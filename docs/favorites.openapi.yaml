@@ -1,0 +1,77 @@
+openapi: 3.1.0
+info:
+  title: FireFly 收藏
+  version: 0.4.0
+security:
+  - Jellyfin: []
+paths:
+  /FireFly/favorites:
+    get:
+      summary: 按收藏时间倒序返回全部收藏和资源分类
+      responses:
+        '200':
+          description: 收藏列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  allOf:
+                    - $ref: '#/components/schemas/Item'
+                    - type: object
+                      required: [category, inLibrary, addedAt]
+                      properties:
+                        category: { type: string, enum: [movie, tv, anime, documentary, variety] }
+                        genreIds: { type: [array, 'null'], items: { type: integer } }
+                        inLibrary: { type: boolean }
+                        addedAt: { type: string, format: date-time }
+    post:
+      summary: 加入收藏或更新同一媒体类型和 TMDb ID 的收藏
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Item'
+                - type: object
+                  properties:
+                    genreIds:
+                      description: 保存供离线分类使用的 TMDb 类型编号
+                      type: [array, 'null']
+                      items: { type: integer }
+      responses:
+        '200': { description: 已收藏 }
+        '400': { description: 缺少片名或 TMDb ID }
+  /FireFly/favorites/{kind}/{tmdbId}:
+    delete:
+      summary: 取消收藏
+      parameters:
+        - name: kind
+          in: path
+          required: true
+          schema: { type: string, enum: [movie, tv] }
+        - name: tmdbId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: 已取消收藏 }
+components:
+  securitySchemes:
+    Jellyfin:
+      type: apiKey
+      in: header
+      name: Authorization
+  schemas:
+    Item:
+      type: object
+      required: [tmdbId, kind, title]
+      properties:
+        tmdbId: { type: string, minLength: 1 }
+        kind: { type: string, enum: [Movie, Series] }
+        title: { type: string, minLength: 1 }
+        originalTitle: { type: [string, 'null'] }
+        year: { type: [integer, 'null'] }
+        posterUrl: { type: [string, 'null'] }
+        rating: { type: [number, 'null'] }

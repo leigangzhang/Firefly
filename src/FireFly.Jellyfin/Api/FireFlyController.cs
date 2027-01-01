@@ -20,11 +20,17 @@ namespace FireFly.Jellyfin.Api;
 /// Stage：preferred 先返回优选结果，fallback 追加降级结果；不传则一次做完。
 /// Category：按哪种资源类型搜（movie / tv / anime / variety / documentary）；不传时按 TMDb 类型自动判断。
 /// </summary>
-public sealed record SearchRequest(string? ItemId, string? Title, string? OriginalTitle, int? Year, MediaKind? Kind, int? Season, string? TmdbId, bool Refresh, SearchStage? Stage = null, string? Category = null);
+public sealed record SearchRequest(string? ItemId, string? Title, string? OriginalTitle, int? Year, MediaKind? Kind, int? Season, string? TmdbId, bool Refresh, SearchStage? Stage = null, string? Category = null)
+{
+    public int[]? MissingEpisodes { get; init; }
+}
 
 /// <summary>提交下载只带版本 ID（InfoHash），完整版本和磁力由服务端从搜索缓存里找回。</summary>
 public sealed record SubmitRequest(MediaQuery Query, string ReleaseId);
 
+public sealed record ArchiveRequest(string? ItemId, string? TmdbId, int Season, int[]? Episodes, string? TaskId = null);
+public sealed record ArchiveSelection(string? ItemId, string? TmdbId, int Season, Guid OperationId,
+    string[] Files, string[] Overwrite, string? TaskId = null);
 
 [ApiController]
 [Route("FireFly")]
@@ -60,7 +66,7 @@ public sealed class FireFlyController : ControllerBase
     {
         var (resource, type) = name switch
         {
-            "firefly.js" or "firefly-i18n.js" or "firefly-drawer.js" or "firefly-hot.js" or "firefly-detail.js"
+            "firefly.js" or "firefly-i18n.js" or "firefly-drawer.js" or "firefly-hot.js" or "firefly-archive.js" or "firefly-detail.js"
                 => ("FireFly.Jellyfin.Web." + name, "application/javascript; charset=utf-8"),
             "firefly.css" => ("FireFly.Jellyfin.Web.firefly.css", "text/css; charset=utf-8"),
             _ => (null, null),
@@ -371,6 +377,8 @@ public sealed class FireFlyController : ControllerBase
             f.TmdbId,
             kind = f.Kind,
             title = current[i]?.Title ?? f.Title,
+            category = f.CategoryFor(current[i]?.GenreIds),
+            genreIds = current[i]?.GenreIds ?? f.GenreIds,
             originalTitle = current[i]?.OriginalTitle ?? f.OriginalTitle,
             f.Year,
             posterUrl = current[i]?.PosterUrl ?? f.PosterUrl,
@@ -455,7 +463,14 @@ public sealed class FireFlyController : ControllerBase
         }
 
         query = await WithTmdbNamesAsync(query, request.Category, ct).ConfigureAwait(false);
-        var result = await _runtime.Search.SearchAsync(query, request.Refresh, request.Stage ?? SearchStage.Full, ct).ConfigureAwait(false);
+        if (request.MissingEpisodes is { } episodes && (query.Kind != MediaKind.Series
+            || episodes.Length is < 1 or > 999 || episodes.Any(n => n is < 1 or > 999)))
+        {
+            return ApiJson(new { error = "请检查补搜集号" }, StatusCodes.Status400BadRequest);
+        }
+        var result = request.MissingEpisodes is null
+            ? await _runtime.Search.SearchAsync(query, request.Refresh, request.Stage ?? SearchStage.Full, ct).ConfigureAwait(false)
+            : await _runtime.Search.SupplementAsync(query, request.MissingEpisodes, request.Refresh, ct).ConfigureAwait(false);
         var categories = _runtime.Rules.Discover.Categories;
 
         // 只下发干净名称和画质信息：不下发原始发布名、磁力、发布站、搜索词和出错的源地址，
@@ -468,7 +483,7 @@ public sealed class FireFlyController : ControllerBase
                 id = r.InfoHash,
                 displayName = ReleaseDisplay.Name(result.Query, r),
                 coverage = result.Query.Kind == MediaKind.Series ? ReleaseDisplay.Coverage(r, _runtime.Rules, result.Query.SeasonEpisodes) : null,
-                r.SizeBytes,
+                SizeBytes = r.PackageSizeBytes,
                 r.CreatedAt,
                 fileCount = r.Files.Count,
                 preferred = r.KeywordRank is not null,
@@ -478,6 +493,7 @@ public sealed class FireFlyController : ControllerBase
             sourceErrors = result.Errors.Count,
             fromCache = result.FromCache,
             needsFallback = result.NeedsFallback,
+            supplementBatches = request.MissingEpisodes is null ? _runtime.Search.SupplementBatches(result) : [],
 
             // 只给类型和数量，不给站点名和关键词
             plan = result.Plan is { } plan
@@ -492,6 +508,26 @@ public sealed class FireFlyController : ControllerBase
                 : null,
             categories = categories.Select(c => new { c.Key, c.Label }),
         });
+    }
+
+    // 原始链接只在管理员主动复制时返回，搜索列表继续只包含版本 ID。
+    [HttpGet("releases/{releaseId}/link")]
+    [Authorize(Policy = Elevated)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public IActionResult ReleaseLink(string releaseId)
+    {
+        var release = _runtime.Search.FindRelease(releaseId);
+        if (release is null)
+        {
+            return ApiJson(new { error = "这个版本的信息已过期，请点刷新重新搜索" }, StatusCodes.Status410Gone);
+        }
+
+        if (release.Magnet?.StartsWith("magnet:?", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            return ApiJson(new { error = "此版本没有可复制的链接" }, StatusCodes.Status404NotFound);
+        }
+
+        return ApiJson(new { magnet = release.Magnet });
     }
 
     [HttpPost("tasks")]
@@ -513,6 +549,126 @@ public sealed class FireFlyController : ControllerBase
         {
             return ApiJson(new { error = ex.Message }, StatusCodes.Status400BadRequest);
         }
+    }
+
+    [HttpPost("archive/files")]
+    [Authorize(Policy = Elevated)]
+    public async Task<IActionResult> ArchiveFiles([FromBody] ArchiveRequest request, CancellationToken ct)
+    {
+        if (request.Season is < 1 or > 999) return ApiJson(new { error = "请检查季号" }, 400);
+        try
+        {
+            var query = await ArchiveQuery(request, ct).ConfigureAwait(false);
+            if (query is null) return ApiJson(new { error = "无法确认当前剧集" }, 400);
+            var list = await Task.Run(() => _runtime.Archiver.ListManual(query, _runtime.DownloadDir,
+                _runtime.App.ListTasks(), ct), ct).ConfigureAwait(false);
+            return ApiJson(new { list.Title, list.Files, list.Error, operationId = Guid.NewGuid() });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or HttpRequestException)
+        {
+            return ApiJson(new { error = "无法读取下载目录或剧集信息" }, 409);
+        }
+    }
+
+    [HttpGet("archive/progress/{id:guid}")]
+    [Authorize(Policy = Elevated)]
+    public IActionResult ArchiveProgress(Guid id) =>
+        ApiJson(new { completed = _runtime.ArchiveProgress.GetValueOrDefault(id) });
+
+    [HttpPost("archive/selected")]
+    [Authorize(Policy = Elevated)]
+    public async Task<IActionResult> ArchiveSelected([FromBody] ArchiveSelection request, CancellationToken ct)
+    {
+        if (request.Season is < 1 or > 999 || request.OperationId == Guid.Empty
+            || request.Files is not { Length: > 0 and <= 999 } || request.Overwrite is null
+            || request.Overwrite.Length > request.Files.Length
+            || request.Files.Concat(request.Overwrite).Any(id => id is not { Length: 64 } || !id.All(Uri.IsHexDigit)))
+        {
+            return ApiJson(new { error = "请检查归档文件和季号" }, 400);
+        }
+        if (!_runtime.ArchiveProgress.TryAdd(request.OperationId, 0))
+        {
+            return ApiJson(new { error = "归档正在进行中" }, 409);
+        }
+        try
+        {
+            var query = await ArchiveQuery(new ArchiveRequest(request.ItemId, request.TmdbId, request.Season, null, request.TaskId), ct)
+                .ConfigureAwait(false);
+            if (query is null) return ApiJson(new { error = "无法确认当前剧集" }, 400);
+            var result = await Task.Run(() => _runtime.Archiver.ArchiveSelected(query, _runtime.DownloadDir,
+                request.Files, request.Overwrite, _runtime.App.ListTasks(),
+                count => _runtime.ArchiveProgress[request.OperationId] = count), ct).ConfigureAwait(false);
+            return ApiJson(new { result.Imported, result.Error });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or HttpRequestException)
+        {
+            return ApiJson(new { error = "归档失败，请检查下载目录、片库权限和剧集信息" }, 409);
+        }
+        finally
+        {
+            _runtime.ArchiveProgress.TryRemove(request.OperationId, out _);
+        }
+    }
+
+    [HttpPost("archive")]
+    [Authorize(Policy = Elevated)]
+    public async Task<IActionResult> Archive([FromBody] ArchiveRequest request, CancellationToken ct)
+    {
+        if (request.Season is < 1 or > 999 || request.Episodes is { Length: 0 or > 999 }
+            || request.Episodes?.Any(n => n is < 1 or > 999) == true)
+        {
+            return ApiJson(new { error = "请检查季号和集号" }, StatusCodes.Status400BadRequest);
+        }
+
+        try
+        {
+            var query = await ArchiveQuery(request, ct, restrictSeason: true).ConfigureAwait(false);
+            if (query is null) return ApiJson(new { error = "无法确认当前剧集" }, StatusCodes.Status400BadRequest);
+            var result = await Task.Run(() => _runtime.Archiver.ArchiveManual(query, _runtime.DownloadDir,
+                request.Episodes, _runtime.App.ListTasks()), ct).ConfigureAwait(false);
+            return ApiJson(new
+            {
+                result.Imported, result.Skipped, result.Waiting, result.Error, result.NeedsConfirmation,
+                indexed = _runtime.Archiver.IsIndexed(result.Paths),
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or HttpRequestException)
+        {
+            return ApiJson(new { error = "归档失败，请检查下载目录、片库权限和剧集信息" }, StatusCodes.Status409Conflict);
+        }
+    }
+
+    private async Task<MediaQuery?> ArchiveQuery(ArchiveRequest request, CancellationToken ct, bool restrictSeason = false)
+    {
+        if (request.TaskId is not null)
+        {
+            return _runtime.App.ArchiveQueryForTask(request.TaskId, request.Season);
+        }
+
+        MediaQuery? query = null;
+        if (Guid.TryParse(request.ItemId, out var id))
+        {
+            query = _library.GetItemById(id) switch
+            {
+                Series s => FromSeries(s, request.Season),
+                Season season when season.Series is { } s && (!restrictSeason || season.IndexNumber == request.Season)
+                    => FromSeries(s, request.Season),
+                Episode e when e.Series is { } s && (!restrictSeason || e.ParentIndexNumber == request.Season)
+                    => FromSeries(s, request.Season),
+                _ => null,
+            };
+        }
+        else if (int.TryParse(request.TmdbId, out var tmdbId) && tmdbId > 0
+            && await _runtime.Tmdb.DetailAsync(MediaKind.Series, tmdbId.ToString(), ct).ConfigureAwait(false) is { } detail)
+        {
+            query = new MediaQuery
+            {
+                Title = detail.Title, OriginalTitle = detail.OriginalTitle, Year = detail.Year,
+                TmdbId = detail.TmdbId, Kind = MediaKind.Series, Season = request.Season,
+            };
+        }
+        if (query is null || string.IsNullOrWhiteSpace(query.Title)) return null;
+        return await WithTmdbNamesAsync(query, null, ct).ConfigureAwait(false);
     }
 
     [HttpGet("tasks")]

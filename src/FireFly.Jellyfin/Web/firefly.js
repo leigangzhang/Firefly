@@ -66,7 +66,29 @@
     setTimeout(function () { img.src = img.src + (img.src.indexOf('?') < 0 ? '?' : '&') + 'retry=1'; }, IMAGE_RETRY_MS);
   }, true);
 
-  function gb(bytes) { return bytes ? (bytes / 1073741824).toFixed(bytes >= 10737418240 ? 0 : 1) + ' GB' : '—'; }
+  function gb(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return T('未知');
+    var units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
+    var unit = 0;
+    while (bytes >= 1024 && unit < units.length - 1) {
+      bytes /= 1024;
+      unit++;
+    }
+    return Number(bytes.toFixed(2)) + ' ' + units[unit];
+  }
+  function taskProgress(files) {
+    var done = 0, total = 0, known = true;
+    files.forEach(function (file) {
+      done += file.bytesDone;
+      total += file.bytesTotal;
+      if (!(file.bytesTotal > 0)) known = false;
+    });
+    var downloaded = done > 0 ? gb(done) : '0 B';
+    if (!known || !total) return { text: downloaded, percent: null };
+    var complete = files.every(function (file) { return file.state === 'Done'; });
+    var percent = complete ? 100 : Math.min(99, Math.floor(done * 100 / total));
+    return { text: complete ? gb(total) : downloaded + ' / ' + gb(total) + ' · ' + percent + '%', percent: percent };
+  }
   function speed(bps) { return bps > 0 ? (bps / 1048576).toFixed(1) + ' MB/s' : ''; }
   function resLabel(r) { return r === 2160 ? '4K' : r ? r + 'p' : ''; }
   function date(s) { return s ? String(s).slice(0, 10) : ''; }
@@ -80,6 +102,7 @@
   F.date = date;
   F.el = el;
   F.gb = gb;
+  F.taskProgress = taskProgress;
   F.resLabel = resLabel;
   F.speed = speed;
   F.tmdbImg = tmdbImg;

@@ -1,0 +1,121 @@
+openapi: 3.1.0
+info:
+  title: FireFly 手动归档
+  version: 0.4.0
+security:
+  - Jellyfin: []
+paths:
+  /FireFly/archive/files:
+    post:
+      summary: 读取剧集在下载目录中的文件并逐集检查可读性
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Series' }
+      responses:
+        '200':
+          description: 文件列表及本次操作标识
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [title, operationId, files, error]
+                properties:
+                  title: { type: string }
+                  operationId: { type: string, format: uuid }
+                  error: { type: [string, 'null'] }
+                  files:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, season, episode, name, size, conflict, error]
+                      properties:
+                        id: { $ref: '#/components/schemas/FileId' }
+                        season: { type: integer }
+                        episode: { type: integer }
+                        name: { type: string }
+                        size: { type: integer, format: int64, description: 文件字节数 }
+                        conflict: { type: boolean, description: 媒体库已有同名文件 }
+                        error: { type: [string, 'null'], description: 文件大小、写入状态或媒体检查失败等不可选原因 }
+        '400': { description: 剧集或季号无效 }
+        '409': { description: 下载目录或剧集信息不可用 }
+  /FireFly/archive/selected:
+    post:
+      summary: 校验并移动选定的视频，保留种子和未选文件
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Series'
+                - type: object
+                  required: [operationId, files, overwrite]
+                  properties:
+                    operationId: { type: string, format: uuid }
+                    files:
+                      type: array
+                      minItems: 1
+                      maxItems: 999
+                      uniqueItems: true
+                      items: { $ref: '#/components/schemas/FileId' }
+                    overwrite:
+                      description: 用户确认覆盖的全部冲突文件标识
+                      type: array
+                      maxItems: 999
+                      items: { $ref: '#/components/schemas/FileId' }
+      responses:
+        '200':
+          description: 已归档的集号和失败原因，全部成功时 error 为空
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [imported, error]
+                properties:
+                  imported: { type: array, items: { type: integer } }
+                  error: { type: [string, 'null'] }
+        '400': { description: 剧集、季号、文件标识或操作标识无效 }
+        '409': { description: 归档正在进行或目录不可用 }
+  /FireFly/archive/progress/{id}:
+    get:
+      summary: 查询进行中的归档请求
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 已归档的视频数，操作不存在或已结束时为零
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [completed]
+                properties:
+                  completed: { type: integer, minimum: 0 }
+components:
+  securitySchemes:
+    Jellyfin:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: Jellyfin 管理员身份
+  schemas:
+    Series:
+      type: object
+      required: [season]
+      anyOf:
+        - required: [itemId]
+        - required: [tmdbId]
+        - required: [taskId]
+      properties:
+        itemId: { type: string, format: uuid }
+        tmdbId: { type: string }
+        taskId: { type: string, minLength: 1, description: 下载任务 ID，优先使用任务保存的剧集信息 }
+        season: { type: integer, minimum: 1, maximum: 999 }
+    FileId:
+      type: string
+      pattern: '^[0-9A-F]{64}$'

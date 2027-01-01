@@ -18,7 +18,12 @@ public sealed class FavoriteItem
 
     public double? Rating { get; set; }
 
+    public IReadOnlyList<int>? GenreIds { get; set; }
+
     public DateTimeOffset AddedAt { get; set; }
+
+    public string CategoryFor(IReadOnlyList<int>? currentGenres) =>
+        MediaCategories.Of(Kind, currentGenres ?? GenreIds ?? []);
 }
 
 public sealed class FavoriteList

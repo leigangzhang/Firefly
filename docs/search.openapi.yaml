@@ -1,0 +1,75 @@
+openapi: 3.1.0
+info:
+  title: FireFly 资源搜索
+  version: 0.4.0
+paths:
+  /FireFly/search:
+    post:
+      summary: 按季搜索或补搜缺少单集版本的集数
+      security:
+        - Jellyfin: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                itemId: { type: string }
+                tmdbId: { type: string }
+                title: { type: string }
+                originalTitle: { type: string }
+                year: { type: integer }
+                kind: { type: string, enum: [Series, Movie] }
+                season: { type: integer }
+                category: { type: string }
+                refresh: { type: boolean, description: 强制重新查询，不复用按季结果或单集补搜缓存。 }
+                stage: { type: string, enum: [full, preferred, fallback] }
+                missingEpisodes:
+                  description: 仅限剧集。提供时只补搜指定集号，忽略 stage，最多查询 36 次。未强制刷新时复用两分钟内命中的单集。
+                  type: array
+                  minItems: 1
+                  maxItems: 999
+                  items: { type: integer, minimum: 1, maximum: 999 }
+      responses:
+        '200':
+          description: 按季返回版本列表，补搜时返回所请求集号的单集版本，包含可复用的缓存命中。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [query, releases, sourceErrors, fromCache, needsFallback]
+                properties:
+                  query: { type: object }
+                  releases:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        displayName: { type: string }
+                        coverage:
+                          type: [object, 'null']
+                          properties:
+                            fullSeason: { type: boolean }
+                            from: { type: [integer, 'null'] }
+                            to: { type: [integer, 'null'] }
+                            episodes: { type: array, items: { type: integer } }
+                  sourceErrors: { type: integer }
+                  fromCache: { type: boolean }
+                  needsFallback: { type: boolean }
+                  supplementBatches:
+                    description: 按季搜索结束后由服务端计算的缺集批次。优选结果仍需降级搜索、电影或单集补搜时为空。
+                    type: array
+                    items:
+                      type: array
+                      maxItems: 36
+                      items: { type: integer, minimum: 1, maximum: 999 }
+                  plan: { type: [object, 'null'] }
+        '400': { description: 影片信息或补搜集号无效 }
+components:
+  securitySchemes:
+    Jellyfin:
+      type: apiKey
+      in: header
+      name: Authorization

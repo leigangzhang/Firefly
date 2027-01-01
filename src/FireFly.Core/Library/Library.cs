@@ -1,6 +1,9 @@
 using FireFly.Core.Models;
+using FireFly.Core.Downloads;
 using FireFly.Core.Parsing;
 using FireFly.Core.Rules;
+using FireFly.Core.Sources;
+using FireFly.Core.Storage;
 
 namespace FireFly.Core.Library;
 
@@ -13,6 +16,8 @@ public interface IMediaHost
 
     /// <summary>库里对应条目的 id，不在库时为 null；详情页"已在库"按钮靠它跳过去。</summary>
     string? FindItemId(MediaQuery query);
+
+    bool IsEpisodeIndexed(string path) => File.Exists(path);
 }
 
 /// <summary>按 Jellyfin / Emby / Plex 通用的命名规范生成落点。</summary>
@@ -51,41 +56,82 @@ public static class LibraryNamer
 }
 
 /// <summary>下载完成后：规范命名 → 移入媒体库（同盘是原子改名）→ 刷新库。</summary>
-public sealed class Archiver
+public sealed partial class Archiver
 {
     private readonly IMediaHost _host;
     private readonly Func<RulesDocument> _rules;
+    private readonly Func<string, string?> _checkMedia;
+    private readonly JsonStore<TaskList>? _tasks;
+    private readonly string? _archiveBackup;
 
-    public Archiver(IMediaHost host, Func<RulesDocument> rules)
+    public Archiver(IMediaHost host, Func<RulesDocument> rules, Func<string, string?>? checkMedia = null,
+        JsonStore<TaskList>? tasks = null, string? archiveBackup = null)
     {
         _host = host;
         _rules = rules;
+        _tasks = tasks;
+        _archiveBackup = archiveBackup;
+        _checkMedia = checkMedia ?? (file => MediaProbe.Check("ffprobe", file));
+    }
+
+    private string? CheckEpisodes(MediaQuery query, IReadOnlyList<string> files, IReadOnlyDictionary<string, ManualFile>? expected)
+    {
+        var rules = _rules();
+        var snapshots = files.Select(path => new FileInfo(path)).ToList();
+        foreach (var file in snapshots)
+        {
+            var number = EpisodeBatch.Episode(file.Name, query);
+            if (number is null) return "无法确认集号或季号";
+            var label = EpisodeBatch.Label([number.Value]);
+            if (!file.Exists || file.LinkTarget is not null || file.Length < rules.MinVideoBytes
+                || MacThunderDownloader.IsWriting(file) || rules.Thunder.TempSuffixes.Any(s => File.Exists(file.FullName + s)))
+            {
+                return label + "缺失、仍在下载或大小不符";
+            }
+            if (expected is not null && _checkedFiles.TryGetValue(expected[file.FullName].Id, out var checkedAt)
+                && DateTimeOffset.UtcNow - checkedAt < CheckLifetime) continue;
+            var error = _checkMedia(file.FullName);
+            if (error is not null) return label + error;
+        }
+
+        // 逐集检查期间可能有新写入，移动前再核对整批快照。
+        foreach (var file in snapshots)
+        {
+            var current = new FileInfo(file.FullName);
+            if (!current.Exists || current.Length != file.Length || current.LastWriteTimeUtc != file.LastWriteTimeUtc
+                || MacThunderDownloader.IsWriting(current) || rules.Thunder.TempSuffixes.Any(s => File.Exists(current.FullName + s)))
+            {
+                return EpisodeBatch.Label([EpisodeBatch.Episode(file.Name, query)!.Value]) + "仍在写入";
+            }
+        }
+        return null;
     }
 
     /// <param name="videoFiles">已经下载完成的视频文件绝对路径。</param>
     public IReadOnlyList<string> Archive(MediaQuery query, IReadOnlyList<string> videoFiles)
     {
+        if (query.Kind == MediaKind.Series)
+        {
+            var result = ArchiveEpisodes(query, videoFiles);
+            if (result.Error is not null) throw new InvalidOperationException(result.Error);
+            return result.Paths;
+        }
         var paths = _host.GetLibraryPaths();
-        var root = query.Kind == MediaKind.Movie ? paths.MovieRoot : paths.SeriesRoot;
+        var root = paths.MovieRoot;
         if (string.IsNullOrWhiteSpace(root))
         {
-            throw new InvalidOperationException(query.Kind == MediaKind.Movie ? "没有配置电影库目录" : "没有配置剧集库目录");
+            throw new InvalidOperationException("没有配置电影库目录");
         }
 
         var rules = _rules();
         var moved = new List<string>();
 
-        // 电影只取最大的那个视频（其余多为花絮/样片）；剧集全部移动
-        var sources = query.Kind == MediaKind.Movie
-            ? videoFiles.OrderByDescending(f => new FileInfo(f).Length).Take(1).ToList()
-            : videoFiles.ToList();
+        // 电影只取最大的那个视频（其余多为花絮/样片）。
+        var sources = videoFiles.OrderByDescending(f => new FileInfo(f).Length).Take(1).ToList();
 
         foreach (var source in sources)
         {
-            var target = query.Kind == MediaKind.Movie
-                ? LibraryNamer.MovieTarget(root, query, source)
-                : LibraryNamer.EpisodeTarget(root, query, source);
-            target = Unique(target);
+            var target = Unique(LibraryNamer.MovieTarget(root, query, source));
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             File.Move(source, target);
             moved.Add(target);
@@ -104,9 +150,9 @@ public sealed class Archiver
 
     /// <summary>
     /// 归档成功后删除本次下载在下载根目录下留下的发布目录。
-    /// 只删下载根目录的直接子目录，且目录里不能还有达到阈值的视频，避免误删其他任务或下载根本身。
+    /// 只删除空目录。已确认归属的迅雷元数据可先移至插件备份区。
     /// </summary>
-    public IReadOnlyList<string> CleanupSources(IReadOnlyList<string> videoFiles, string downloadRoot)
+    public IReadOnlyList<string> CleanupSources(IReadOnlyList<string> videoFiles, string downloadRoot, DownloadTask? task = null)
     {
         if (string.IsNullOrWhiteSpace(downloadRoot))
         {
@@ -120,7 +166,6 @@ public sealed class Archiver
             root = fullRoot;
         }
 
-        var rules = _rules();
         var dirs = videoFiles
             .Select(file => TopLevelDirectory(root, file))
             .Where(dir => dir is not null)
@@ -135,18 +180,43 @@ public sealed class Archiver
                 continue;
             }
 
-            var hasRemainingVideo = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)
-                .Any(file => rules.IsVideo(file) && new FileInfo(file).Length >= rules.MinVideoBytes);
-            if (hasRemainingVideo)
+            var entries = Directory.GetFileSystemEntries(dir);
+            if (entries.Length > 0 && task is not null)
+            {
+                BackupThunderMetadata(task, dir, entries);
+            }
+            if (Directory.EnumerateFileSystemEntries(dir).Any())
             {
                 continue;
             }
 
-            Directory.Delete(dir, recursive: true);
+            Directory.Delete(dir);
             removed.Add(dir);
         }
 
         return removed;
+    }
+
+    private void BackupThunderMetadata(DownloadTask task, string dir, string[] entries)
+    {
+        var hash = InfoHash.Normalize(task.Release.InfoHash);
+        if (_archiveBackup is null || hash is null || !Guid.TryParseExact(task.Id, "N", out _)) return;
+        if (_tasks?.Read(list => list.Tasks.Any(t => t.Id != task.Id && t.IsActive
+            && InfoHash.Normalize(t.Release.InfoHash) == hash)) == true) return;
+
+        // 逐文件写入标记和其他附件一律留在原目录。种子必须与当前任务的哈希一致。
+        if (entries.Length > 2 || entries.Any(path => !File.Exists(path) || new FileInfo(path).LinkTarget is not null)) return;
+        var seeds = entries.Where(path => path.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (seeds.Count != 1 || TorrentCache.TryRead(seeds[0], hash) is null) return;
+        var marker = "." + hash + ".js";
+        if (entries.Any(path => path != seeds[0] && !string.Equals(Path.GetFileName(path), marker, StringComparison.OrdinalIgnoreCase))) return;
+
+        var backup = Path.Combine(_archiveBackup, task.Id, Path.GetFileName(dir));
+        Directory.CreateDirectory(backup);
+        foreach (var entry in entries)
+        {
+            File.Move(entry, Path.Combine(backup, Path.GetFileName(entry)));
+        }
     }
 
     /// <summary>与视频同目录、同名前缀的字幕：movie.srt / movie.chs.ass。</summary>
@@ -160,7 +230,7 @@ public sealed class Archiver
 
         var stem = Path.GetFileNameWithoutExtension(video);
         return Directory.EnumerateFiles(dir)
-            .Where(f => rules.IsSubtitle(f) && Path.GetFileName(f).StartsWith(stem, StringComparison.OrdinalIgnoreCase))
+            .Where(f => rules.IsSubtitle(f) && Path.GetFileName(f).StartsWith(stem + ".", StringComparison.OrdinalIgnoreCase))
             .ToList();
     }
 

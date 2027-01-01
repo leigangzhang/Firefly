@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using FireFly.Core.Models;
 using FireFly.Core.Rules;
+using FireFly.Core.Parsing;
 
 namespace FireFly.Core.Downloads;
 
@@ -27,17 +28,20 @@ public sealed class MacThunderDownloader : IDownloader
     private readonly Func<RulesDocument> _rules;
     private readonly Func<string, CancellationToken, Task<int>> _open;
     private readonly Func<string, CancellationToken, Task> _setSavePath;
+    private readonly TorrentCache? _cache;
 
     public MacThunderDownloader(
         Func<string> downloadDir,
         Func<RulesDocument> rules,
         Func<string, CancellationToken, Task<int>>? open = null,
-        Func<string, CancellationToken, Task>? setSavePath = null)
+        Func<string, CancellationToken, Task>? setSavePath = null,
+        string? dataDir = null)
     {
         _downloadDir = downloadDir;
         _rules = rules;
         _open = open ?? OpenWithSystemAsync;
         _setSavePath = setSavePath ?? SetThunderSavePathAsync;
+        _cache = dataDir is null ? null : new TorrentCache(dataDir);
     }
 
     public string Name => "迅雷（macOS）";
@@ -64,70 +68,121 @@ public sealed class MacThunderDownloader : IDownloader
     public DownloadProgress Probe(DownloadTask task)
     {
         var dir = _downloadDir();
-        if (!Directory.Exists(dir))
-        {
-            return new DownloadProgress(0, ExpectedTotal(task.Release), false, Array.Empty<string>());
-        }
-
         var rules = _rules();
-        var since = task.SubmittedAt.AddMinutes(-5);
-        var files = SafeEnumerate(dir)
-            .Select(p => new FileInfo(p))
-            .Where(f => f.LastWriteTimeUtc >= since.UtcDateTime || f.CreationTimeUtc >= since.UtcDateTime)
-            .ToList();
-
-        var expected = Videos(task.Release.Files, rules);
-        if (expected.Count > 0)
+        var release = task.Release;
+        var ambiguous = false;
+        var folder = Directory.Exists(dir) ? ThunderTaskFolder.Find(dir, release.InfoHash, out ambiguous) : null;
+        if (ambiguous)
         {
-            return ProbeByFileList(expected, files, rules);
+            return new DownloadProgress(task.BytesDone, task.BytesTotal, false, [])
+            {
+                Message = "多个下载目录具有同一任务哈希，已保留下载文件",
+            };
+        }
+        string? seedIssue = null;
+        var seed = _cache?.Read(dir, ref folder, release.InfoHash, out seedIssue)
+            ?? (folder is null ? [] : ThunderTaskFolder.ReadTorrentFiles(folder));
+        var manifest = Videos(seed, rules);
+        var expected = manifest.Count > 0 ? manifest : Videos(release.Files, rules);
+        var files = ScanFiles(folder ?? dir, task.SubmittedAt, folder is not null);
+        var progress = expected.Count > 0
+            ? ProbeByFileList(expected, files, rules, folder ?? dir, release, folder is not null, task)
+            : ProbeByReleaseName(release, files, rules);
+
+        if (seedIssue is not null)
+        {
+            return progress with { Complete = false, CompletedFiles = [], Message = seedIssue };
         }
 
-        // 资源站没给文件清单时，先按种子哈希找迅雷的任务文件夹，用里面的种子当清单
-        if (ThunderTaskFolder.Find(dir, task.Release.InfoHash) is { } folder
-            && Videos(ThunderTaskFolder.ReadTorrentFiles(folder), rules) is { Count: > 0 } fromTorrent)
+        if (task.Query.Kind != MediaKind.Series)
         {
-            var inFolder = SafeEnumerate(folder).Select(p => new FileInfo(p)).ToList();
-            return ProbeByFileList(fromTorrent, inFolder, rules);
+            return progress;
         }
 
-        return ProbeByReleaseName(task.Release, files, rules);
+        return EpisodeBatch.Check(task, expected, progress, rules);
     }
 
-    private static List<ReleaseFile> Videos(IEnumerable<ReleaseFile> files, RulesDocument rules) =>
-        files.Where(f => rules.IsVideo(f.Path) && f.Size >= rules.MinVideoBytes).ToList();
-
-    /// <summary>有文件清单：按文件名逐个找。正式文件名存在、大小到位、旁边没有临时文件，才算这一集完成。</summary>
-    internal static DownloadProgress ProbeByFileList(IReadOnlyList<ReleaseFile> expected, IReadOnlyList<FileInfo> files, RulesDocument rules)
+    internal static List<FileInfo> ScanFiles(string dir, DateTimeOffset submitted, bool identified)
     {
-        var byName = files.GroupBy(f => f.Name, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.OrderByDescending(f => f.LastWriteTimeUtc).First(), StringComparer.OrdinalIgnoreCase);
-        long done = 0;
-        var total = expected.Sum(f => f.Size);
-        var completed = new List<string>();
+        var since = identified ? DateTime.MinValue : submitted.AddMinutes(-5).UtcDateTime;
+        return SafeEnumerate(dir).Select(p => new FileInfo(p))
+            .Where(f => identified || f.LastWriteTimeUtc >= since || f.CreationTimeUtc >= since)
+            .ToList();
+    }
 
+    internal static List<ReleaseFile> Videos(IEnumerable<ReleaseFile> files, RulesDocument rules) =>
+        files.Where(f => rules.IsVideo(f.Path) && (f.Size <= 0 || f.Size >= rules.MinVideoBytes)).ToList();
+
+    // 任务目录由哈希确认时可使用相对路径。共享下载目录中不能只凭同名文件匹配。
+    internal static DownloadProgress ProbeByFileList(
+        IReadOnlyList<ReleaseFile> expected, IReadOnlyList<FileInfo> files, RulesDocument rules,
+        string root, Release release, bool identified, DownloadTask? task = null)
+    {
+        var paths = files.ToDictionary(f => Path.GetRelativePath(root, f.FullName).Replace('\\', '/'), StringComparer.Ordinal);
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        var completed = new List<string>();
+        long done = 0;
+        var total = (release with { Files = expected, SizeBytes = 0 }).PackageSizeBytes;
         foreach (var want in expected)
         {
-            var name = Path.GetFileName(want.Path);
-            var temp = rules.Thunder.TempSuffixes
-                .Select(s => byName.GetValueOrDefault(name + s))
-                .FirstOrDefault(f => f is not null);
-
-            if (byName.TryGetValue(name, out var final) && temp is null)
+            var path = want.Path.Replace('\\', '/');
+            if (task?.Query.Kind == MediaKind.Series && task.ArchivedPaths.Count > 0
+                && EpisodeBatch.Episode(path, task.Query) is int number)
             {
-                done += Math.Min(final.Length, want.Size);
-                if (final.Length >= want.Size)
+                var archived = task.ArchivedPaths.FirstOrDefault(p => rules.IsVideo(p)
+                    && EpisodeBatch.Episode(p, task.Query) == number && File.Exists(p) && new FileInfo(p).Length == want.Size);
+                if (archived is not null)
                 {
-                    completed.Add(final.FullName);
+                    done += want.Size;
+                    completed.Add(archived);
+                    continue;
                 }
             }
-            else if (temp is not null || final is not null)
+            var target = FindTarget(path, paths, release, identified, rules);
+            if (target is null || !used.Add(target))
             {
-                // 迅雷可能预分配空间，这里的大小只是近似进度（M2 实测时确认）
-                done += Math.Min((temp ?? final)!.Length, want.Size);
+                continue;
+            }
+
+            var final = paths.GetValueOrDefault(target);
+            var temp = rules.Thunder.TempSuffixes.Select(suffix => paths.GetValueOrDefault(target + suffix))
+                .FirstOrDefault(f => f is not null);
+            var current = temp ?? final;
+            if (current is null) continue;
+            done += want.Size > 0 ? Math.Min(current.Length, want.Size) : current.Length;
+            // 迅雷会直接写最终文件名，逐文件 .js 标记仍在时即使长度已足也不能入库。
+            if (temp is null && final is not null && want.Size > 0 && final.Length == want.Size && !IsWriting(final))
+            {
+                completed.Add(final.FullName);
             }
         }
 
-        return new DownloadProgress(done, total, completed.Count == expected.Count, completed);
+        return new DownloadProgress(done, total, total > 0 && completed.Count == expected.Count, completed);
+    }
+
+    private static string? FindTarget(
+        string path, IReadOnlyDictionary<string, FileInfo> paths, Release release, bool identified, RulesDocument rules)
+    {
+        bool Exists(string key) => paths.ContainsKey(key) || rules.Thunder.TempSuffixes.Any(s => paths.ContainsKey(key + s));
+        if (Exists(path)) return path;
+        var separator = path.IndexOf('/');
+        if (identified && separator >= 0 && Exists(path[(separator + 1)..])) return path[(separator + 1)..];
+
+        foreach (var name in new[] { release.Name, release.DisplayName })
+        {
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            var candidate = name + "/" + path;
+            if (Exists(candidate)) return candidate;
+        }
+
+        // 电影通常用视频文件名（去掉扩展名）作为目录名。
+        if (separator < 0)
+        {
+            var candidate = Path.GetFileNameWithoutExtension(path) + "/" + path;
+            if (Exists(candidate)) return candidate;
+        }
+
+        return null;
     }
 
     /// <summary>没有文件清单：找与种子同名的文件夹或文件，里面的视频文件就是目标。</summary>
@@ -139,24 +194,37 @@ public sealed class MacThunderDownloader : IDownloader
             .Where(n => !string.IsNullOrWhiteSpace(n))
             .Select(n => Path.DirectorySeparatorChar + StripWhitespace(n!))
             .ToList();
-        var related = files.Where(f => names.Any(n => StripWhitespace(f.FullName).Contains(n, StringComparison.Ordinal))).ToList();
+        var related = files.Where(f => names.Any(n =>
+        {
+            var path = StripWhitespace(f.FullName);
+            return path.Contains(n + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                || path.EndsWith(n, StringComparison.Ordinal)
+                || path.EndsWith(n + f.Extension, StringComparison.Ordinal);
+        })).ToList();
         var hasTemp = related.Any(f => rules.Thunder.TempSuffixes.Any(s => f.Name.EndsWith(s, StringComparison.OrdinalIgnoreCase)));
         var videos = related.Where(f => rules.IsVideo(f.Name) && f.Length >= rules.MinVideoBytes).ToList();
-        var done = related.Sum(f => f.Length);
-        var total = Math.Max(release.SizeBytes, done);
-        var complete = !hasTemp && videos.Count > 0 && done >= release.SizeBytes;
+        var done = related.Where(f => rules.IsVideo(f.Name) || rules.Thunder.TempSuffixes.Any(suffix =>
+            f.Name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && rules.IsVideo(f.Name[..^suffix.Length])))
+            .Sum(f => f.Length);
+        // 旧任务可能把附件体积存成整包大小。小于最小视频体积的值不能用来判定下载完成。
+        var total = release.SizeBytes >= rules.MinVideoBytes ? Math.Max(0, release.SizeBytes) : 0;
+        var complete = !hasTemp && videos.Count > 0 && total > 0 && done >= total && !videos.Any(IsWriting);
         return new DownloadProgress(done, total, complete, complete ? videos.Select(v => v.FullName).ToList() : Array.Empty<string>());
     }
 
-    private static string StripWhitespace(string s) => string.Concat(s.Where(c => !char.IsWhiteSpace(c)));
+    internal static bool IsWriting(FileInfo video) =>
+        File.Exists(Path.Combine(video.DirectoryName!, "." + video.Name + ".js"));
 
-    private static long ExpectedTotal(Release r) => r.Files.Count > 0 ? r.Files.Sum(f => f.Size) : r.SizeBytes;
+    private static string StripWhitespace(string s) => string.Concat(s.Where(c => !char.IsWhiteSpace(c)));
 
     private static IEnumerable<string> SafeEnumerate(string dir)
     {
         try
         {
-            return Directory.EnumerateFiles(dir, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = 4 }).ToList();
+            return Directory.EnumerateFiles(dir, "*", new EnumerationOptions
+            {
+                RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = 4,
+            }).ToList();
         }
         catch (IOException)
         {

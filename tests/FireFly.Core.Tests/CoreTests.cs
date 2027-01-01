@@ -42,6 +42,8 @@ public class ReleaseParserTests
     [Theory]
     [InlineData("The Crown S02E05 1080p", 5)]
     [InlineData("王冠.第03集", 3)]
+    [InlineData("新聊斋 第一季 07集", 7)]
+    [InlineData("新聊斋 第一季 全07集", null)]
     [InlineData("Show.EP07.2160p", 7)]
     [InlineData("Show.E12", 12)]
     [InlineData("Oppenheimer.2023.2160p", null)]
@@ -87,6 +89,7 @@ public class SearchServiceTests
     private sealed class FakeSource : IResourceSource
     {
         private readonly Func<string, IReadOnlyList<Release>> _answer;
+        private readonly object _gate = new();
 
         public FakeSource(Func<string, IReadOnlyList<Release>> answer) => _answer = answer;
 
@@ -96,8 +99,114 @@ public class SearchServiceTests
 
         public Task<IReadOnlyList<Release>> SearchAsync(string keyword, CancellationToken ct, int? maxPages = null)
         {
-            Asked.Add(keyword);
+            lock (_gate) Asked.Add(keyword);
             return Task.FromResult(_answer(keyword));
+        }
+    }
+
+    [Fact]
+    public async Task EpisodeSearchStopsAtFirstMatchingSingleAndKeepsItAvailableForDownload()
+    {
+        var source = new FakeSource(k => k switch
+        {
+            "新聊斋 第一季 07集" => [R("pack", "新聊斋 第一季 第07-08集"), R("wrong", "新聊斋 S01E08")],
+            "新聊斋 S01E07" => [R("seven", "新聊斋 S01E07"), R("seven", "新聊斋 S01E07")],
+            "新聊斋 第一季 08集" => [R("eight", "新聊斋 第一季 08集")],
+            _ => [],
+        });
+        var service = new SearchService(() => [source], () => Rules, () => []);
+        var query = new MediaQuery { Kind = MediaKind.Series, Title = "新聊斋", Season = 1 };
+        var result = await service.SupplementAsync(query, [7, 8], default);
+        Assert.Equal(3, source.Asked.Count);
+        Assert.DoesNotContain("新聊斋 S01E08", source.Asked);
+        Assert.Equal(["eight", "seven"], result.Releases.Select(r => r.InfoHash).Order());
+        Assert.NotNull(service.FindRelease("seven"));
+    }
+
+    [Fact]
+    public void SeasonSupplementBatchesCoverAllMissingEpisodesWithoutTreatingPacksAsSingles()
+    {
+        var service = new SearchService(() => [new FakeSource(_ => [])], () => Rules, () => []);
+        var query = new MediaQuery { Kind = MediaKind.Series, Title = "新聊斋", Season = 1, SeasonEpisodes = 40 };
+        var result = new SearchResult(query,
+            [R("pack", "新聊斋 第17-20集"), R("single", "新聊斋 S01E20"), R("single2", "新聊斋 S01E20")], [], [], false);
+        var batches = service.SupplementBatches(result);
+        Assert.Equal([36, 3], batches.Select(batch => batch.Length));
+        Assert.Equal(Enumerable.Range(1, 40).Where(n => n != 20), batches.SelectMany(batch => batch));
+        Assert.Empty(service.SupplementBatches(result with { NeedsFallback = true }));
+        Assert.Empty(service.SupplementBatches(result with { Query = query with { Kind = MediaKind.Movie } }));
+        Assert.Empty(service.SupplementBatches(result with { Query = query with { SeasonEpisodes = 1 },
+            Releases = [R("one", "新聊斋 S01E01")] }));
+        Assert.Equal([1, 2, 3, 4], Assert.Single(service.SupplementBatches(result with
+        {
+            Query = query with { SeasonEpisodes = null }, Releases = [R("full", "新聊斋 全04集")],
+        })));
+        Assert.Empty(service.SupplementBatches(result with { Query = query with { SeasonEpisodes = null }, Releases = [] }));
+    }
+
+    [Fact]
+    public async Task SupplementReusesOnlyMatchingEpisodesAndRespectsRefresh()
+    {
+        var source = new FakeSource(k => ReleaseParser.ParseEpisode(k) is int n
+            ? [R($"ep{n}", $"新聊斋 S01E{n:00}")] : []);
+        var service = new SearchService(() => [source], () => Rules, () => []);
+        var query = new MediaQuery { Kind = MediaKind.Series, Title = "新聊斋", Season = 1 };
+        await service.SupplementAsync(query, [17, 18, 19, 20], default);
+        var extra = await service.SupplementAsync(query, [20, 21, 22, 23, 24], default);
+        Assert.Equal(8, source.Asked.Count);
+        Assert.Equal(5, extra.Releases.Count);
+        Assert.Single(source.Asked, k => k.Contains("20集"));
+        Assert.NotNull(service.FindRelease("ep20"));
+        Assert.True((await service.SupplementAsync(query, [20], default)).FromCache);
+        await service.SupplementAsync(query, [20], true, default);
+        Assert.Equal(9, source.Asked.Count);
+        await service.SupplementAsync(query with { Category = "anime" }, [20], default);
+        Assert.Equal(10, source.Asked.Count);
+        service.ClearCache();
+        await service.SupplementAsync(query, [20], default);
+        Assert.Equal(11, source.Asked.Count);
+    }
+
+    [Fact]
+    public async Task EpisodeSearchHasBoundedConcurrencyAndQueryCount()
+    {
+        var source = new CountingSource();
+        var service = new SearchService(() => [source, source, source], () => Rules, () => []);
+        var query = new MediaQuery { Kind = MediaKind.Series, Title = "Sample", Season = 1 };
+        var result = await service.SupplementAsync(query, Enumerable.Range(7, 6).ToArray(), default);
+        Assert.Empty(result.Releases);
+        Assert.Equal(36, source.Calls);
+        Assert.InRange(source.Peak, 2, 6);
+        Assert.Equal(36, source.FirstPageCalls);
+        var wide = new CountingSource();
+        var wideService = new SearchService(() => [wide, wide, wide], () => Rules, () => []);
+        await wideService.SupplementAsync(query, Enumerable.Range(1, 20).ToArray(), default);
+        Assert.Equal(36, wide.Calls);
+        Assert.Equal(20, wide.Episodes.Count);
+    }
+
+    private sealed class CountingSource : IResourceSource
+    {
+        private readonly object _gate = new();
+        private int _running;
+        public int Calls;
+        public int Peak;
+        public int FirstPageCalls;
+        public HashSet<int> Episodes { get; } = [];
+        public string Name => "counting";
+
+        public async Task<IReadOnlyList<Release>> SearchAsync(string keyword, CancellationToken ct, int? maxPages = null)
+        {
+            lock (_gate)
+            {
+                Calls++;
+                if (ReleaseParser.ParseEpisode(keyword) is int episode) Episodes.Add(episode);
+                if (maxPages == 1) FirstPageCalls++;
+                Peak = Math.Max(Peak, ++_running);
+            }
+            await Task.Delay(10, ct);
+            lock (_gate) _running--;
+            return [];
         }
     }
 
@@ -543,6 +652,59 @@ public sealed class TempDir : IDisposable
 
 public class DownloadTests
 {
+    [Fact]
+    public void LoadsPreviousTaskListWithRemovedAndActiveTasks()
+    {
+        using var dir = new TempDir();
+        var path = Path.Combine(dir.Path, "tasks.json");
+        File.WriteAllText(path, """
+            {"tasks":[{"id":"old","state":"Removed"},{"id":"current","state":"Downloading"}]}
+            """);
+        var store = new JsonStore<TaskList>(path);
+        var tasks = store.Read(list => list.Tasks);
+        Assert.Equal(2, tasks.Count);
+        Assert.False(tasks[0].IsActive);
+        Assert.True(tasks[1].IsActive);
+    }
+
+    [Fact]
+    public void ArchiveQueryUsesStoredSeriesEvenWithoutTmdbId()
+    {
+        using var dir = new TempDir();
+        var store = new JsonStore<TaskList>(System.IO.Path.Combine(dir.Path, "tasks.json"));
+        var downloader = new MacThunderDownloader(() => dir.Path, () => Rules,
+            (_, _) => Task.FromResult(0), (_, _) => Task.CompletedTask);
+        var app = new FireFlyApp(store, downloader);
+        var series = new DownloadTask
+        {
+            State = TaskState.Done,
+            Query = new MediaQuery { Kind = MediaKind.Series, Title = "Sample", Season = 2, SeasonEpisodes = 8 },
+        };
+        var movie = new DownloadTask { Query = new MediaQuery { Kind = MediaKind.Movie, Title = "Sample" } };
+        store.Update(list =>
+        {
+            list.Tasks.AddRange([series, movie]);
+            return 0;
+        });
+
+        Assert.Equal(series.Query, app.ArchiveQueryForTask(series.Id, 2));
+        Assert.Equal(series.Query with { Season = 1, SeasonEpisodes = null }, app.ArchiveQueryForTask(series.Id, 1));
+        Assert.Null(app.ArchiveQueryForTask(movie.Id, 1));
+        Assert.Null(app.ArchiveQueryForTask("missing", 1));
+    }
+
+    [Fact]
+    public void PackageSizeUsesCompleteFileListAndFallsBackToReportedTotal()
+    {
+        var pack = new Release { SizeBytes = 100, Files = [new("01.mkv", 300), new("02.mkv", 500)] };
+        Assert.Equal(800, pack.PackageSizeBytes);
+        Assert.Equal(300, (pack with { Files = [new("01.mkv", 300)] }).PackageSizeBytes);
+        Assert.Equal(100, (pack with { Files = [new("01.mkv", 300), new("02.mkv", 0)] }).PackageSizeBytes);
+        Assert.Equal(0, (pack with { SizeBytes = 0, Files = [new("01.mkv", 300), new("02.mkv", 0)] }).PackageSizeBytes);
+        Assert.Equal(0, (pack with { SizeBytes = -1, Files = [] }).PackageSizeBytes);
+        Assert.Equal(100, (pack with { Files = [new("01.mkv", long.MaxValue), new("02.mkv", 1)] }).PackageSizeBytes);
+    }
+
     private static readonly RulesDocument Rules = RulesLoader.LoadDefault();
     private const long Mb = 1 << 20;
 
@@ -553,6 +715,144 @@ public class DownloadTests
         Magnet = "magnet:?xt=urn:btih:H1",
         Files = new[] { new ReleaseFile("Dune.2021.2160p.mkv", 100 * Mb), new ReleaseFile("readme.txt", 1) },
     };
+
+    [Fact]
+    public void LegacyAttachmentSizeCannotFinishSingleEpisodeOrSetItsTotal()
+    {
+        using var dir = new TempDir();
+        var release = Movie with { Name = "Sample.S01E01", SizeBytes = 636979, Files = [] };
+        dir.File("Sample.S01E01/S01E01.mkv", 100 * Mb);
+        var downloader = new MacThunderDownloader(() => dir.Path, () => Rules);
+        var progress = downloader.Probe(new DownloadTask { Query = new MediaQuery { Kind = MediaKind.Series }, Release = release });
+        Assert.Equal(100 * Mb, progress.BytesDone);
+        Assert.Equal(0, progress.BytesTotal);
+        Assert.False(progress.Complete);
+    }
+
+    [Fact]
+    public void SeasonWithUnknownTotalCannotFinishOnFirstEpisode()
+    {
+        using var dir = new TempDir();
+        var release = Movie with { Name = "Sample.S01.全36集", Files = [], SizeBytes = 0 };
+        var file = new FileInfo(dir.File("Sample.S01.全36集/S01E01.mkv", 100 * Mb));
+        var progress = MacThunderDownloader.ProbeByReleaseName(release, [file], Rules);
+        Assert.False(progress.Complete);
+        Assert.Equal(0, progress.BytesTotal);
+        Assert.Equal(100 * Mb, progress.BytesDone);
+        Assert.Empty(progress.CompletedFiles);
+    }
+
+    [Fact]
+    public void PartialSeasonCannotFinishEvenWhenReportedSizeMatchesOneEpisode()
+    {
+        using var dir = new TempDir();
+        var release = Movie with { Name = "Sample.S01.全36集", Files = [new("S01E01.mkv", 100 * Mb)], SizeBytes = 100 * Mb };
+        dir.File("Sample.S01.全36集/S01E01.mkv", 100 * Mb);
+        var downloader = new MacThunderDownloader(() => dir.Path, () => Rules);
+        var task = new DownloadTask { Query = new MediaQuery { Kind = MediaKind.Series }, Release = release };
+        var progress = downloader.Probe(task);
+        Assert.False(progress.Complete);
+        Assert.Equal(0, progress.BytesTotal);
+        Assert.Equal(100 * Mb, progress.BytesDone);
+    }
+
+    [Fact]
+    public void ProbeDoesNotCountSameFileTwiceOrMatchAnotherTaskFolder()
+    {
+        using var dir = new TempDir();
+        var release = Movie with { Name = "Sample.S01", Files = [new("Sample.S01/A/S01E01.mkv", 100 * Mb), new("Sample.S01/B/S01E01.mkv", 200 * Mb)] };
+        dir.File("Sample.S01/A/S01E01.mkv", 100 * Mb);
+        dir.File("Other/B/S01E01.mkv", 200 * Mb);
+        var downloader = new MacThunderDownloader(() => dir.Path, () => Rules);
+        var progress = downloader.Probe(new DownloadTask { Release = release });
+        Assert.Equal(100 * Mb, progress.BytesDone);
+        Assert.Equal(300 * Mb, progress.BytesTotal);
+        Assert.False(progress.Complete);
+    }
+
+    [Fact]
+    public void WatcherUsesMeasuredTotalAndResetsStabilityAfterIncompleteScan()
+    {
+        using var dir = new TempDir();
+        var store = new JsonStore<TaskList>(System.IO.Path.Combine(dir.Path, "tasks.json"));
+        var task = new DownloadTask { Release = Movie, BytesTotal = 999 * Mb, StableChecks = 1 };
+        store.Update(l => { l.Tasks.Add(task); return 0; });
+        var downloader = new MacThunderDownloader(() => dir.Path, () => Rules);
+        var watcher = new DownloadWatcher(store, downloader, new Archiver(new FakeHost(dir.Path, dir.Path), () => Rules));
+        watcher.Tick();
+        Assert.Equal(100 * Mb, task.BytesTotal);
+        Assert.Equal(0, task.StableChecks);
+    }
+
+    [Fact]
+    public void ProbeCountsDifferentSizedEpisodesAndIgnoresUnrelatedFiles()
+    {
+        using var dir = new TempDir();
+        var release = Movie with
+        {
+            Name = "Sample.S01.E01-E03",
+            Files = [new("01.mkv", 100 * Mb), new("02.mkv", 200 * Mb), new("03.mkv", 300 * Mb)],
+        };
+        dir.File("Sample.S01.E01-E03/01.mkv", 100 * Mb);
+        dir.File("Sample.S01.E01-E03/02.mkv.xltd", 50 * Mb);
+        dir.File("Another/03.mkv", 300 * Mb);
+        var downloader = new MacThunderDownloader(() => dir.Path, () => Rules);
+        var progress = downloader.Probe(new DownloadTask { Query = new MediaQuery { Kind = MediaKind.Series }, Release = release });
+        Assert.Equal(150 * Mb, progress.BytesDone);
+        Assert.Equal(600 * Mb, progress.BytesTotal);
+        Assert.False(progress.Complete);
+        Assert.Single(progress.CompletedFiles);
+    }
+
+    [Fact]
+    public void ProbePrefersTaskTorrentOverIncompleteSourceList()
+    {
+        using var dir = new TempDir();
+        var release = Movie with { Name = "Sample.S01.全2集", Files = [new("S01E01.mkv", 100 * Mb)] };
+        dir.File("Sample/.H1.js", 1);
+        dir.File("Sample/S01E01.mkv", 100 * Mb);
+        var torrent = "d4:infod5:filesl"
+            + "d6:lengthi" + (100 * Mb) + "e4:pathl10:S01E01.mkveed6:lengthi" + (200 * Mb) + "e4:pathl10:S01E02.mkvee"
+            + "e4:name6:Sampleee";
+        File.WriteAllText(Path.Combine(dir.Path, "Sample", ".magent_X.torrent"), torrent);
+        var downloader = new MacThunderDownloader(() => dir.Path, () => Rules);
+        var progress = downloader.Probe(new DownloadTask { Query = new MediaQuery { Kind = MediaKind.Series }, Release = release });
+        Assert.False(progress.Complete);
+        Assert.Equal(300 * Mb, progress.BytesTotal);
+        Assert.Equal(100 * Mb, progress.BytesDone);
+    }
+
+    [Fact]
+    public void WatcherWaitsForAllEpisodesAndCorrectsTotalWhenTorrentAppears()
+    {
+        using var dir = new TempDir();
+        var host = new FakeHost(Path.Combine(dir.Path, "movies"), Path.Combine(dir.Path, "tv"));
+        var store = new JsonStore<TaskList>(Path.Combine(dir.Path, "tasks.json"));
+        var task = new DownloadTask
+        {
+            Query = new MediaQuery { Kind = MediaKind.Series, Title = "Sample", Season = 1, SeasonEpisodes = 2 },
+            Release = Movie with { Name = "Sample.S01.全2集", Files = [], SizeBytes = 100 * Mb },
+        };
+        store.Update(l => { l.Tasks.Add(task); return 0; });
+        var downloader = new MacThunderDownloader(() => dir.Path, () => Rules);
+        var watcher = new DownloadWatcher(store, downloader, new Archiver(host, () => Rules));
+        var first = dir.File("Sample.S01.全2集/S01E01.mkv", 100 * Mb);
+        watcher.Tick();
+        watcher.Tick();
+        Assert.Equal(TaskState.Downloading, task.State);
+        Assert.Equal(0, host.Refreshes);
+        Assert.True(File.Exists(first));
+        dir.File("Sample.S01.全2集/.H1.js", 1);
+        var torrent = "d4:infod5:filesl"
+            + "d6:lengthi" + (100 * Mb) + "e4:pathl10:S01E01.mkveed6:lengthi" + (200 * Mb) + "e4:pathl10:S01E02.mkvee"
+            + "e4:name6:Sampleee";
+        File.WriteAllText(Path.Combine(dir.Path, "Sample.S01.全2集", ".magent_X.torrent"), torrent);
+        watcher.Tick();
+        Assert.Equal(300 * Mb, task.BytesTotal);
+        Assert.Equal(100 * Mb, task.BytesDone);
+        Assert.Equal(TaskState.Downloading, task.State);
+        Assert.Equal(0, host.Refreshes);
+    }
 
     [Fact]
     public void ProbeByNameAcceptsDisplayNameFolder()
@@ -737,7 +1037,7 @@ public class DownloadTests
         Directory.CreateDirectory(releaseDir);
         var video = System.IO.Path.Combine(releaseDir, "Dune.2021.2160p.mkv");
         using (var fs = new FileStream(video, FileMode.Create)) { fs.SetLength(100 * Mb); }
-        System.IO.File.WriteAllText(System.IO.Path.Combine(releaseDir, "advert.torrent"), "x");
+        // 仅空目录可清理，带种子或其他下载文件的目录由 ArchiveTests 单独覆盖。
 
         clock = clock.AddSeconds(10);
         watcher.Tick();
@@ -1359,6 +1659,38 @@ public class SeasonTests
 
 public class FavoriteTests
 {
+    [Theory]
+    [InlineData(MediaKind.Movie, 16, "anime")]
+    [InlineData(MediaKind.Series, 99, "documentary")]
+    [InlineData(MediaKind.Series, 10764, "variety")]
+    [InlineData(MediaKind.Series, 10767, "variety")]
+    public void FavoritesUseDetailGenresAndKeepSavedGenresOffline(MediaKind kind, int genre, string expected)
+    {
+        var json = $$"""{"id":1,"name":"Sample","genres":[{"id":{{genre}},"name":"Example"}]}""";
+        var detail = System.Text.Json.JsonSerializer.Deserialize<TmdbClient.TmdbResult>(json,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!.ToItem(kind);
+        var item = new FavoriteItem { Kind = kind, TmdbId = "1", Title = "Sample" };
+        Assert.Equal(expected, item.CategoryFor(detail.GenreIds));
+        using var dir = new TempDir();
+        var path = System.IO.Path.Combine(dir.Path, "favorites.json");
+        var favorites = new Favorites(new JsonStore<FavoriteList>(path));
+        item.GenreIds = [genre];
+        favorites.Add(item);
+        var saved = new Favorites(new JsonStore<FavoriteList>(path)).List().Single();
+        Assert.Equal(expected, saved.CategoryFor(null));
+    }
+
+    [Fact]
+    public void LegacyFavoritesWithoutGenreIdsFallBackToKind()
+    {
+        var old = System.Text.Json.JsonSerializer.Deserialize<FavoriteItem>("""{"tmdbId":"1","title":"Sample"}""",
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!;
+        Assert.Equal("movie", old.CategoryFor(null));
+        old.Kind = MediaKind.Series;
+        Assert.Equal("tv", old.CategoryFor(null));
+        Assert.Equal("anime", old.CategoryFor([16]));
+    }
+
     [Fact]
     public void AddDedupesAndRemoves()
     {

@@ -29,19 +29,7 @@
   function renderDetail(body, d, meta) {
     var isTv = d.kind === 'Series';
     var label = d.title + (d.year ? ' (' + d.year + ')' : '');
-    var favBtn = el('button', { class: 'ff-btn ff-ghost ff-fav' });
-    var favorite = !!meta.favorite;
-    function paintFav() { favBtn.textContent = favorite ? T('♥ 已收藏') : T('♡ 收藏'); favBtn.classList.toggle('ff-fav-on', favorite); }
-    paintFav();
-    favBtn.addEventListener('click', function () {
-      favBtn.disabled = true;
-      var req = favorite
-        ? api('DELETE', 'favorites/' + (isTv ? 'tv' : 'movie') + '/' + d.tmdbId)
-        : api('POST', 'favorites', { kind: d.kind, tmdbId: d.tmdbId, title: d.title, originalTitle: d.originalTitle, year: d.year, posterUrl: d.posterUrl, rating: d.rating });
-      req.then(function (r) { favorite = r.favorite; paintFav(); })
-        .catch(function (e) { toast(e.message, null, true); })
-        .then(function () { favBtn.disabled = false; });
-    });
+    var favBtn = F.favoriteButton(d, !!meta.favorite);
     var download = el('button', { class: 'ff-btn', text: T('⬇ 下载'), onclick: function () {
       openSearch({ title: d.title, originalTitle: d.originalTitle, year: d.year, kind: d.kind, tmdbId: d.tmdbId }, d.title);
     } });
@@ -266,17 +254,23 @@
     if (!host || host.querySelector('.ff-detail-btn[data-id="' + id + '"]')) return;
     if (pendingId === id) return;
     pendingId = id;
-    var old = host.querySelector('.ff-detail-btn');
-    if (old) old.remove();
+    host.querySelectorAll('.ff-detail-btn,.ff-archive-btn').forEach(function (old) { old.remove(); });
     window.ApiClient.getItem(window.ApiClient.getCurrentUserId(), id).then(function (item) {
       pendingId = null;
       var kind = { Movie: 'Movie', Series: 'Series', Season: 'Series', Episode: 'Series' }[item.Type];
-      if (!kind || host.querySelector('.ff-detail-btn')) return;
+      if (!kind || id !== currentItemId() || host.querySelector('.ff-detail-btn')) return;
       var season = item.Type === 'Season' ? item.IndexNumber : item.Type === 'Episode' ? item.ParentIndexNumber : undefined;
-      host.appendChild(el('button', {
+      var more = host.querySelector(':scope > .btnMoreCommands');
+      host.insertBefore(el('button', {
         is: 'emby-button', class: 'button-flat detailButton ff-detail-btn', 'data-id': id, title: T('获取资源'),
         onclick: function () { openSearch({ itemId: id, kind: kind, season: season }, item.SeriesName || item.Name); },
-      }, [el('div', { class: 'detailButton-content' }, [el('span', { class: 'material-icons detailButton-icon', text: 'cloud_download', 'aria-hidden': 'true' })])]));
+      }, [el('div', { class: 'detailButton-content' }, [el('span', { class: 'material-icons detailButton-icon', text: 'cloud_download', 'aria-hidden': 'true' })])]), more);
+      if (kind === 'Series') {
+        host.insertBefore(el('button', {
+          is: 'emby-button', class: 'button-flat detailButton ff-archive-btn', title: T('归档'), 'aria-label': T('归档'),
+          onclick: function () { F.openArchive({ itemId: id }, season || 1); },
+        }, [el('div', { class: 'detailButton-content' }, [el('span', { class: 'material-icons detailButton-icon', text: 'drive_file_move', 'aria-hidden': 'true' })])]), more);
+      }
     }, function () { pendingId = null; });
   }
 

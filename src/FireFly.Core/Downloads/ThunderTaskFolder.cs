@@ -1,19 +1,21 @@
 using System.Text;
+using System.Security.Cryptography;
 using FireFly.Core.Models;
 
 namespace FireFly.Core.Downloads;
 
 /// <summary>
-/// 迅雷（macOS）给每个 BT 任务建的文件夹里有两个隐藏文件：".{种子哈希}.js" 和 ".magent_*.torrent"。
-/// 用前者认出任务文件夹，从后者读出完整文件清单，不依赖资源站抓到的名字和大小（网页站点经常抓不准）。
+/// 迅雷（macOS）可用 ".{种子哈希}.js" 标记任务目录，磁力和直接导入的种子文件名可能不同。
+/// 直接导入时哈希标记可能延迟出现，TorrentCache 会先核对种子本身。
 /// </summary>
 internal static class ThunderTaskFolder
 {
-    private const int MaxTorrentBytes = 16 << 20;
+    internal const int MaxTorrentBytes = 16 << 20;
 
     /// <summary>下载目录下第一层里带 ".{哈希}.js" 标记的文件夹；找不到返回 null。</summary>
-    public static string? Find(string downloadDir, string infoHash)
+    public static string? Find(string downloadDir, string infoHash, out bool ambiguous)
     {
+        ambiguous = false;
         if (string.IsNullOrWhiteSpace(infoHash))
         {
             return null;
@@ -22,9 +24,13 @@ internal static class ThunderTaskFolder
         var marker = "." + infoHash.Trim() + ".js";
         try
         {
-            return Directory.EnumerateDirectories(downloadDir)
-                .FirstOrDefault(d => Directory.EnumerateFiles(d, ".*.js")
-                    .Any(f => string.Equals(Path.GetFileName(f), marker, StringComparison.OrdinalIgnoreCase)));
+            var matches = Directory.EnumerateDirectories(downloadDir)
+                .Where(d => new DirectoryInfo(d).LinkTarget is null)
+                .Where(d => Directory.EnumerateFiles(d, ".*.js")
+                    .Any(f => string.Equals(Path.GetFileName(f), marker, StringComparison.OrdinalIgnoreCase)))
+                .Take(2).ToArray();
+            ambiguous = matches.Length > 1;
+            return matches.Length == 1 ? matches[0] : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -51,13 +57,32 @@ internal static class ThunderTaskFolder
     }
 
     /// <summary>从种子的 info 字典里取文件清单：多文件种子读 files，单文件种子读 name + length。</summary>
-    internal static IReadOnlyList<ReleaseFile> ParseFiles(byte[] data)
+    internal static IReadOnlyList<ReleaseFile> ParseFiles(byte[] data, string? expectedHash = null) =>
+        ParseFiles(data, expectedHash, out _);
+
+    internal static IReadOnlyList<ReleaseFile> ParseFiles(byte[] data, string? expectedHash, out string infoHash)
     {
         var pos = 0;
-        if (Bencode.Read(data, ref pos) is not Dictionary<string, object> root
+        var infoStart = 0;
+        var infoEnd = 0;
+        void RecordInfo(int start, int end)
+        {
+            infoStart = start;
+            infoEnd = end;
+        }
+
+        if (Bencode.Read(data, ref pos, onInfo: RecordInfo) is not Dictionary<string, object> root
+            || (expectedHash is not null && pos != data.Length)
             || !root.TryGetValue("info", out var infoObj) || infoObj is not Dictionary<string, object> info)
         {
             throw new FormatException("种子里没有 info");
+        }
+
+        // BT 的 InfoHash 对应原始 info 字典字节，重新编码会改变字节序列。
+        infoHash = Convert.ToHexString(SHA1.HashData(data.AsSpan(infoStart, infoEnd - infoStart)));
+        if (expectedHash is not null && !string.Equals(expectedHash, infoHash, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new FormatException("种子与下载任务不匹配");
         }
 
         var name = Text(info, "name.utf-8") ?? Text(info, "name") ?? string.Empty;
@@ -88,7 +113,7 @@ internal static class ThunderTaskFolder
     {
         private const int MaxDepth = 32;
 
-        public static object Read(byte[] s, ref int i, int depth = 0)
+        public static object Read(byte[] s, ref int i, int depth = 0, Action<int, int>? onInfo = null)
         {
             if (depth > MaxDepth || i >= s.Length)
             {
@@ -125,7 +150,13 @@ internal static class ThunderTaskFolder
                     while (i < s.Length && s[i] != 'e')
                     {
                         var key = Encoding.UTF8.GetString((byte[])ReadBytes(s, ref i));
-                        dict[key] = Read(s, ref i, depth + 1);
+                        var start = i;
+                        if (!dict.TryAdd(key, Read(s, ref i, depth + 1)))
+                        {
+                            throw new FormatException("种子存在重复字段");
+                        }
+
+                        if (depth == 0 && key == "info") onInfo?.Invoke(start, i);
                     }
 
                     i++;
@@ -141,7 +172,7 @@ internal static class ThunderTaskFolder
         {
             var colon = IndexOf(s, (byte)':', i);
             var length = int.Parse(Encoding.ASCII.GetString(s, i, colon - i), System.Globalization.CultureInfo.InvariantCulture);
-            if (length < 0 || colon + 1 + length > s.Length)
+            if (length < 0 || length > s.Length - colon - 1)
             {
                 throw new FormatException("种子格式不对");
             }

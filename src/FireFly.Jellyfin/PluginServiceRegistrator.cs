@@ -1,6 +1,7 @@
 using FireFly.Jellyfin.Injection;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
@@ -15,7 +16,9 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton(sp =>
         {
             var plugin = Plugin.Instance ?? throw new InvalidOperationException("FireFly 插件尚未加载");
-            return new FireFlyRuntime(new JellyfinMediaHost(sp.GetRequiredService<ILibraryManager>()), plugin.DataFolderPath);
+            var encoder = sp.GetRequiredService<IMediaEncoder>();
+            return new FireFlyRuntime(new JellyfinMediaHost(sp.GetRequiredService<ILibraryManager>()), plugin.DataFolderPath,
+                () => encoder.ProbePath);
         });
         serviceCollection.AddTransient<IStartupFilter, InjectionStartupFilter>();
         serviceCollection.AddHostedService<TaskMonitorService>();

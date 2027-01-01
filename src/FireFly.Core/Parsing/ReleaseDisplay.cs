@@ -100,12 +100,16 @@ public static partial class ReleaseDisplay
     private static EpisodeCoverage Partial(List<int> episodes) =>
         new(false, episodes.Count > 0 ? episodes.Min() : null, episodes.Count > 0 ? episodes.Max() : null, episodes);
 
+    /// <summary>发布名明确标出的整季集数优先于站点提供的局部文件清单。</summary>
+    public static int? DeclaredSeasonCount(string name) =>
+        AllRegex().Match(name) is { Success: true } all ? int.Parse(all.Groups[1].Value) : null;
+
     /// <summary>从发布名里认出集数范围："全12集"、"第08-10集"、"第05集"；认不出返回 null。</summary>
     public static string? Episodes(string name)
     {
-        if (AllRegex().Match(name) is { Success: true } all)
+        if (DeclaredSeasonCount(name) is int count)
         {
-            return $"全{int.Parse(all.Groups[1].Value):00}集";
+            return $"全{count:00}集";
         }
 
         var range = CnRangeRegex().Match(name);

@@ -33,6 +33,9 @@ public sealed class JellyfinMediaHost : IMediaHost
 
     public void RequestRefresh() => _library.QueueLibraryScan();
 
+    public bool IsEpisodeIndexed(string path) =>
+        _library.FindByPath(path, false) is MediaBrowser.Controller.Entities.TV.Episode;
+
     public string? FindItemId(MediaQuery query)
     {
         var kind = query.Kind == MediaKind.Movie ? BaseItemKind.Movie : BaseItemKind.Series;

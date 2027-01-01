@@ -34,7 +34,7 @@ public sealed class FireFlyApp
         {
             Query = query,
             Release = release,
-            BytesTotal = release.Files.Count > 0 ? release.Files.Sum(f => f.Size) : release.SizeBytes,
+            BytesTotal = release.PackageSizeBytes,
             Message = "已交给迅雷，等待开始下载",
         };
         _tasks.Update(l =>
@@ -46,6 +46,13 @@ public sealed class FireFlyApp
     }
 
     public IReadOnlyList<DownloadTask> ListTasks() => _tasks.Read(l => l.Tasks.ToList());
+
+    public MediaQuery? ArchiveQueryForTask(string taskId, int season)
+    {
+        var query = _tasks.Read(l => l.Tasks.FirstOrDefault(t => t.Id == taskId)?.Query);
+        if (query is not { Kind: MediaKind.Series } || string.IsNullOrWhiteSpace(query.Title)) return null;
+        return query.Season == season ? query : query with { Season = season, SeasonEpisodes = null };
+    }
 
     public bool Dismiss(string id) =>
         _tasks.Update(l => l.Tasks.RemoveAll(t => t.Id == id && t.State != TaskState.Archiving) > 0);

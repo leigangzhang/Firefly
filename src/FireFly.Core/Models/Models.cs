@@ -98,6 +98,28 @@ public sealed record Release
 
     public IReadOnlyList<ReleaseFile> Files { get; init; } = Array.Empty<ReleaseFile>();
 
+    // 清单缺项时不能把部分文件的大小当成整包大小。
+    [JsonIgnore]
+    public long PackageSizeBytes
+    {
+        get
+        {
+            var reported = Math.Max(0, SizeBytes);
+            long total = 0;
+            foreach (var file in Files)
+            {
+                if (file.Size <= 0 || file.Size > long.MaxValue - total)
+                {
+                    return reported;
+                }
+
+                total += file.Size;
+            }
+
+            return total > 0 ? total : reported;
+        }
+    }
+
     public DateTimeOffset? CreatedAt { get; init; }
 
     public string Source { get; init; } = string.Empty;
@@ -148,6 +170,8 @@ public enum TaskState
     Archiving,
     Done,
     Failed,
+    // 兼容 0.4.0 已保存的终态，避免旧任务导致整份记录读取失败。
+    Removed,
 }
 
 public sealed class DownloadTask
@@ -177,12 +201,23 @@ public sealed class DownloadTask
 
     public List<string> ArchivedPaths { get; set; } = new();
 
+    /// <summary>原下载路径供入库确认后清理，重启时不能从媒体库路径推断下载目录。</summary>
+    public List<string> ArchiveSources { get; set; } = new();
+
+    /// <summary>全部目标已移动，等待 Jellyfin 扫描。中断在移动过程中时仍须重新核对清单。</summary>
+    public bool AwaitingIndex { get; set; }
+
     public string? Message { get; set; }
 
     [JsonIgnore]
     public bool IsActive => State is TaskState.Submitted or TaskState.Downloading or TaskState.Stalled or TaskState.Archiving;
 }
 
-public sealed record DownloadProgress(long BytesDone, long BytesTotal, bool Complete, IReadOnlyList<string> CompletedFiles);
+public sealed record DownloadProgress(long BytesDone, long BytesTotal, bool Complete, IReadOnlyList<string> CompletedFiles)
+{
+    public string? Message { get; init; }
+
+    public string? Pending { get; init; }
+}
 
 public sealed record LibraryPaths(string? MovieRoot, string? SeriesRoot);

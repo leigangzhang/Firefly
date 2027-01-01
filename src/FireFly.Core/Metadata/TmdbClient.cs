@@ -741,6 +741,9 @@ public sealed class TmdbClient
         [JsonPropertyName("genre_ids")]
         public List<int>? GenreIds { get; set; }
 
+        // 详情接口返回 genres 对象数组，榜单和搜索返回 genre_ids。
+        public List<TmdbGenre>? Genres { get; set; }
+
         /// <summary>只有 /search/multi 和 /trending/all 会带：movie、tv、person。</summary>
         [JsonPropertyName("media_type")]
         public string? MediaType { get; set; }
@@ -761,7 +764,7 @@ public sealed class TmdbClient
                 string.IsNullOrEmpty(PosterPath) ? null : images + PosterSize + PosterPath,
                 VoteAverage,
                 NumberOfSeasons,
-                GenreIds);
+                GenreIds ?? Genres?.Select(g => g.Id).ToList());
         }
     }
 }

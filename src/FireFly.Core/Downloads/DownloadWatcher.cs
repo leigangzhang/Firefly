@@ -38,7 +38,7 @@ public sealed class DownloadWatcher
 
     public void Tick()
     {
-        var active = _store.Read(l => l.Tasks.Where(t => t.IsActive && t.State != TaskState.Archiving).Select(t => t.Id).ToList());
+        var active = _store.Read(l => l.Tasks.Where(t => t.IsActive).Select(t => t.Id).ToList());
         foreach (var id in active)
         {
             Step(id);
@@ -51,6 +51,19 @@ public sealed class DownloadWatcher
         if (task is null)
         {
             return;
+        }
+
+        if (task.State == TaskState.Archiving && task.AwaitingIndex)
+        {
+            if (_archiver.IsIndexed(task.ArchivedPaths))
+            {
+                FinishArchive(task);
+            }
+            return;
+        }
+        if (task.State == TaskState.Archiving)
+        {
+            Save(id, t => { t.State = TaskState.Downloading; t.StableChecks = 0; });
         }
 
         DownloadProgress progress;
@@ -74,8 +87,6 @@ public sealed class DownloadWatcher
                 var seconds = t.LastProgressAt is { } last ? Math.Max(1, (now - last).TotalSeconds) : 0;
                 t.SpeedBps = seconds > 0 ? (progress.BytesDone - previous) / seconds : 0;
                 t.LastProgressAt = now;
-                t.BytesDone = progress.BytesDone;
-                t.StableChecks = 0;
                 if (t.State is TaskState.Submitted or TaskState.Stalled)
                 {
                     t.State = TaskState.Downloading;
@@ -87,15 +98,32 @@ public sealed class DownloadWatcher
                 t.SpeedBps = 0;
             }
 
-            t.BytesTotal = Math.Max(progress.BytesTotal, t.BytesTotal);
+            var unchanged = previous == progress.BytesDone && t.BytesTotal == progress.BytesTotal;
+            t.BytesDone = progress.BytesDone;
+            t.BytesTotal = progress.BytesTotal;
+            if (progress.Message is not null)
+            {
+                t.StableChecks = 0;
+                t.State = TaskState.Stalled;
+                t.Message = progress.Message;
+                return;
+            }
+            if (!progress.Complete)
+            {
+                t.StableChecks = 0;
+                if (progress.Pending is not null) t.Message = progress.Pending;
+            }
 
             if (progress.Complete)
             {
-                t.StableChecks = progress.BytesDone == previous ? t.StableChecks + 1 : 1;
+                t.StableChecks = unchanged ? t.StableChecks + 1 : 1;
                 if (t.StableChecks >= _options.StableChecksRequired)
                 {
-                    t.State = TaskState.Archiving;
-                    t.Message = "正在移入媒体库";
+                    if (t.Query.Kind == MediaKind.Movie)
+                    {
+                        t.State = TaskState.Archiving;
+                        t.Message = "正在移入媒体库";
+                    }
                     readyToArchive = true;
                 }
                 else if (t.State != TaskState.Downloading)
@@ -126,30 +154,19 @@ public sealed class DownloadWatcher
 
     private void Archive(string id, IReadOnlyList<string> files)
     {
-        var task = _store.Read(l => l.Tasks.First(t => t.Id == id));
+        var task = _store.Read(l => l.Tasks.FirstOrDefault(t => t.Id == id));
+        if (task is null) return;
         try
         {
+            Save(id, t => t.ArchiveSources = t.ArchiveSources.Concat(files.Except(t.ArchivedPaths)).Distinct().ToList());
+            if (task.Query.Kind == MediaKind.Series)
+            {
+                ArchiveEpisodes(task, files);
+                return;
+            }
             var moved = _archiver.Archive(task.Query, files);
-            IReadOnlyList<string> cleaned;
-            var cleanupNote = string.Empty;
-            try
-            {
-                cleaned = _archiver.CleanupSources(files, _downloader.DownloadDir);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
-            {
-                cleaned = Array.Empty<string>();
-                cleanupNote = "；下载目录清理失败：" + ex.Message;
-            }
-
-            Save(id, t =>
-            {
-                t.State = TaskState.Done;
-                t.ArchivedPaths = moved.ToList();
-                t.Message = $"已入库 {moved.Count} 个文件"
-                    + (cleaned.Count > 0 ? $"，已清理 {cleaned.Count} 个下载目录" : string.Empty)
-                    + cleanupNote;
-            });
+            Save(id, t => t.ArchivedPaths = moved.ToList());
+            FinishArchive(task);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
@@ -159,6 +176,52 @@ public sealed class DownloadWatcher
                 t.Message = "归档失败：" + ex.Message;
             });
         }
+    }
+
+    private void ArchiveEpisodes(DownloadTask task, IReadOnlyList<string> files)
+    {
+        var result = _archiver.ArchiveEpisodes(task.Query, files,
+            path => Save(task.Id, t => t.ArchivedPaths.Add(path)),
+            () => Save(task.Id, t => { t.State = TaskState.Archiving; t.Message = "正在移入媒体库"; }));
+        if (result.Error is not null)
+        {
+            Save(task.Id, t =>
+            {
+                t.State = TaskState.Stalled;
+                t.StableChecks = 0;
+                t.Message = result.Error;
+            });
+            return;
+        }
+        Save(task.Id, t =>
+        {
+            t.ArchivedPaths = t.ArchivedPaths.Concat(result.Paths).Distinct().ToList();
+            t.AwaitingIndex = true;
+            t.State = TaskState.Archiving;
+            t.Message = "等待 Jellyfin 确认全部目标集已入库";
+        });
+        if (_archiver.IsIndexed(task.ArchivedPaths)) FinishArchive(task);
+    }
+
+    private void FinishArchive(DownloadTask task)
+    {
+        var cleanupNote = string.Empty;
+        try
+        {
+            var cleaned = _archiver.CleanupSources(task.ArchiveSources, _downloader.DownloadDir, task);
+            if (cleaned.Count > 0) cleanupNote = $"，已清理 {cleaned.Count} 个下载目录";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            cleanupNote = "；下载目录清理失败：" + ex.Message;
+        }
+        Save(task.Id, t =>
+        {
+            t.State = TaskState.Done;
+            t.AwaitingIndex = false;
+            t.ArchiveSources.Clear();
+            t.Message = $"已入库 {t.ArchivedPaths.Count} 个文件" + cleanupNote;
+        });
     }
 
     private void Save(string id, Action<DownloadTask> change) =>

@@ -207,7 +207,7 @@ public static partial class ReleaseParser
     [GeneratedRegex(@"(?:(?<![A-Za-z0-9])[Ss]\d{1,2}[\s._-]?[Ee][Pp]?|(?<![A-Za-z0-9])[Ee][Pp]?)(?<n>\d{1,3})(?![0-9])")]
     private static partial Regex EpisodeRegex();
 
-    [GeneratedRegex(@"第\s*(\d{1,3})\s*[集话話]")]
+    [GeneratedRegex(@"(?:第|季)\s*(\d{1,3})\s*[集话話]")]
     private static partial Regex EpisodeChineseRegex();
 
     [GeneratedRegex(@"【(?<name>[^】]*?)发布[^】]*】")]

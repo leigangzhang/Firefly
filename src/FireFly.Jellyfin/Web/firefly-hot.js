@@ -15,7 +15,14 @@
   var DEFAULT_SORT = 'hot';
   // 当前所在的视图：list（榜单/搜索）、favorites（收藏）、detail（详情，from 记来处，返回时回到那里）
   var route = { view: 'list' };
-  var favScroll = 0;
+  var favoriteCategories = { all: '全部', movie: '电影', tv: '剧集', anime: '动漫', documentary: '纪录片', variety: '综艺' };
+  var pendingRemovals = new Set();
+  if (F.I18N) F.I18N.extend({
+    'zh-TW': { '取消收藏': '取消收藏', '收藏': '收藏' },
+    en: { '取消收藏': 'Remove from favorites', '收藏': 'Add to favorites' },
+    ja: { '取消收藏': 'お気に入りから削除', '收藏': 'お気に入りに追加' },
+    ko: { '取消收藏': '즐겨찾기에서 삭제', '收藏': '즐겨찾기에 추가' },
+  });
   // 浏览器刷新后回到刷新前的 FireFly 页面；只存在本标签页里
   var SAVED_KEY = 'firefly.page';
   var hot = { state: { category: 'movie', sort: DEFAULT_SORT, page: 1 }, genres: {}, totalPages: 1, loading: false, view: null, rows: null };
@@ -37,12 +44,12 @@
   }
 
   function goBack() {
-    if (route.view === 'detail' && route.from === 'favorites') showFavorites(favScroll); else showList();
+    if (route.view === 'detail' && route.from === 'favorites') showFavorites(route.favoriteCategory, route.favoriteScroll); else showList();
   }
 
   // 刷新当前视图，不用浏览器刷新（那会回到 Jellyfin 首页）
   function refresh() {
-    if (route.view === 'favorites') showFavorites();
+    if (route.view === 'favorites') showFavorites(route.favoriteCategory, scroller().scrollTop);
     else if (route.view === 'detail') openDetail(route.kind, route.tmdbId, route.from);
     else if (srch.q) { var q = srch.q; srch.q = ''; srch.seq++; startSearch(q); }
     else loadFilters();
@@ -63,8 +70,11 @@
     openHot();
     if (saved.q) { page.input.value = saved.q; page.searchBox.classList.add('ff-has-text'); startSearch(saved.q); }
     var r = saved.route || {};
-    if (r.view === 'favorites') showFavorites();
-    else if (r.view === 'detail' && r.tmdbId) openDetail(r.kind, r.tmdbId, r.from);
+    if (r.view === 'favorites') showFavorites(r.favoriteCategory);
+    else if (r.view === 'detail' && r.tmdbId) {
+      route = r;
+      openDetail(r.kind, r.tmdbId, r.from);
+    }
   }
 
   function openHot() {
@@ -347,11 +357,11 @@
   }
 
   // genreNames：类型 ID → 名称；不传时用当前分类的类型表（详情页的同类推荐会传自己那一类的）
-  function card(i, mixed, genreNames) {
+  function card(i, mixed, genreNames, categoryLabel) {
     // 搜索结果电影、剧集混排：副标题标出类型，不用当前分类的类型表
     var names = genreNames || hot.genres;
     var genres = mixed ? [i.kind === 'Series' ? T('剧集|单部') : T('电影|单部')] : (i.genreIds || []).map(function (g) { return names[g]; }).filter(Boolean).slice(0, 2);
-    var sub = [i.year, genres.join(' / ')].filter(Boolean).join(' · ');
+    var sub = [i.year, categoryLabel || genres.join(' / ')].filter(Boolean).join(' · ');
     return el('div', { class: 'ff-card', onclick: function () { openDetail(i.kind, i.tmdbId); } }, [
       el('div', { class: 'ff-poster' }, [
         i.posterUrl ? el('img', { src: tmdbImg(i.posterUrl), loading: 'lazy', alt: i.title }) : el('div', { class: 'ff-noposter' }),
@@ -363,22 +373,117 @@
     ]);
   }
 
-  // scrollTo：从详情页返回时回到原来的滚动位置
-  function showFavorites(scrollTo) {
+  function favoriteButton(item, favorite, onRemove) {
+    var button = el('button', { type: 'button', class: onRemove ? 'ff-favorite-heart' : 'ff-btn ff-ghost ff-fav' });
+    function paint() {
+      button.classList.toggle('ff-fav-on', favorite);
+      button.setAttribute('aria-pressed', String(favorite));
+      if (onRemove) {
+        button.title = T(favorite ? '取消收藏' : '收藏');
+        button.setAttribute('aria-label', button.title + ' · ' + item.title);
+        button.replaceChildren(icon(favorite ? 'favorite' : 'favorite_border'));
+      } else {
+        button.textContent = favorite ? T('♥ 已收藏') : T('♡ 收藏');
+      }
+    }
+    paint();
+    button.addEventListener('click', async function (event) {
+      event.stopPropagation();
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        var request = favorite
+          ? api('DELETE', 'favorites/' + (item.kind === 'Series' ? 'tv' : 'movie') + '/' + encodeURIComponent(item.tmdbId))
+          : api('POST', 'favorites', { kind: item.kind, tmdbId: item.tmdbId, title: item.title,
+            originalTitle: item.originalTitle, year: item.year, posterUrl: item.posterUrl, rating: item.rating, genreIds: item.genreIds });
+        var result = await (onRemove ? onRemove(request) : request);
+        favorite = result.favorite;
+        paint();
+      } catch (err) {
+        F.toast(err.message, null, true);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    return button;
+  }
+
+  function showFavorites(category, scrollTo) {
     if (!page) openHot();
     var body = beginDetail();
-    route = { view: 'favorites' };
+    var selected = Object.keys(favoriteCategories).includes(category) ? category : 'all';
+    var current = route = { view: 'favorites', favoriteCategory: selected };
     page.back.textContent = T('← 返回榜单');
     save();
     body.appendChild(el('h2', { class: 'ff-h2', text: T('我的收藏') }));
-    var grid = el('div', { class: 'ff-grid ff-hot-grid' });
+    var filters = el('div', { class: 'ff-fopts ff-favorite-filters', role: 'group', 'aria-label': T('分类') });
+    var grid = el('div', { class: 'ff-grid ff-hot-grid ff-favorite-grid' });
+    var status = el('div', { class: 'ff-msg', role: 'status', text: T('加载中…') });
+    body.appendChild(filters);
+    body.appendChild(status);
     body.appendChild(grid);
-    api('GET', 'favorites').then(function (items) {
-      if (page.detail !== body || route.view !== 'favorites') return;
-      if (!items.length) { grid.appendChild(el('div', { class: 'ff-msg', text: T('还没有收藏。在详情页点"收藏"即可加入这里。') })); return; }
-      items.forEach(function (i) { grid.appendChild(card(i)); });
+    // 刷新或返回收藏页时，等已提交的取消操作结束，避免读到旧列表。
+    Promise.allSettled(pendingRemovals).then(function () {
+      return api('GET', 'favorites');
+    }).then(function (items) {
+      if (!page || route !== current) return;
+      var cards = items.map(function (i) {
+        var key = i.category || (i.kind === 'Series' ? 'tv' : 'movie');
+        var node = card(i, false, {}, T(favoriteCategories[key]));
+        var entry = { key: key, node: node, removing: false };
+        node.appendChild(favoriteButton(i, true, async function (request) {
+          pendingRemovals.add(request);
+          entry.removing = true;
+          updateGrid();
+          try {
+            var result = await request;
+            if (result.favorite === false) {
+              node.remove();
+              cards.splice(cards.indexOf(entry), 1);
+            }
+            return result;
+          } finally {
+            pendingRemovals.delete(request);
+            entry.removing = false;
+            if (route === current) updateGrid();
+          }
+        }));
+        grid.appendChild(node);
+        return entry;
+      });
+      var buttons = Object.keys(favoriteCategories).map(function (key) {
+        var button = el('button', { class: 'ff-fopt', text: T(favoriteCategories[key]), onclick: function () {
+          select(key);
+          scroller().scrollTop = 0;
+          save();
+        } });
+        filters.appendChild(button);
+        return { key: key, button: button };
+      });
+      function select(key) {
+        current.favoriteCategory = key;
+        buttons.forEach(function (entry) {
+          var active = entry.key === key;
+          entry.button.classList.toggle('ff-on', active);
+          entry.button.setAttribute('aria-pressed', String(active));
+        });
+        updateGrid();
+      }
+      function updateGrid() {
+        var key = current.favoriteCategory;
+        var count = 0;
+        var total = 0;
+        cards.forEach(function (entry) {
+          if (!entry.removing) total++;
+          entry.node.hidden = entry.removing || (key !== 'all' && entry.key !== key);
+          if (!entry.node.hidden) count++;
+        });
+        status.hidden = count > 0;
+        status.textContent = !total ? T('还没有收藏。在详情页点"收藏"即可加入这里。') : T('没有符合条件的影片，换个筛选试试');
+      }
+      select(selected);
       if (scrollTo) scroller().scrollTop = scrollTo;
-    }).catch(function (e) { message(body, e.message, 'ff-error'); });
+    }).catch(function (e) { if (page && route === current) message(body, e.message, 'ff-error'); });
   }
 
   // ---------- 资源详情页 ----------
@@ -399,9 +504,14 @@
   function openDetail(kind, tmdbId, from) {
     if (!page) openHot();
     if (!from) from = route.view === 'favorites' ? 'favorites' : route.view === 'detail' ? route.from : 'list';
-    if (route.view === 'favorites') favScroll = scroller().scrollTop;
+    var favoriteCategory = route.favoriteCategory;
+    var favoriteScroll = route.view === 'favorites' ? scroller().scrollTop : route.favoriteScroll;
     var body = beginDetail();
     route = { view: 'detail', kind: kind, tmdbId: tmdbId, from: from };
+    if (from === 'favorites') {
+      route.favoriteCategory = favoriteCategory;
+      route.favoriteScroll = favoriteScroll;
+    }
     page.back.textContent = from === 'favorites' ? T('← 返回收藏') : T('← 返回榜单');
     save();
     var seg = kind === 'Series' ? 'tv' : 'movie';
@@ -414,6 +524,7 @@
   }
 
   F.card = card;
+  F.favoriteButton = favoriteButton;
   F.closePage = closePage;
   F.displayName = displayName;
   F.enter = enter;

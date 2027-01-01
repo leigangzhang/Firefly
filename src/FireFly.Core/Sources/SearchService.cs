@@ -84,9 +84,11 @@ public enum SearchStage
 public sealed class SearchService
 {
     private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(6);
+    private static readonly TimeSpan EpisodeReuseTtl = TimeSpan.FromMinutes(2);
     private readonly Func<RulesDocument> _rules;
     private readonly Func<string, SearchPlan> _plan;
     private readonly ConcurrentDictionary<string, (DateTimeOffset At, SearchResult Result)> _cache = new();
+    private readonly SemaphoreSlim _requests = new(MaxParallelRequests);
 
     /// <summary>所有站点用同一组关键词（不区分类型）。</summary>
     public SearchService(Func<IReadOnlyList<IResourceSource>> sources, Func<RulesDocument> rules, Func<IReadOnlyList<string>> keywords)
@@ -113,7 +115,7 @@ public sealed class SearchService
 
     /// <summary>
     /// 按 InfoHash 找回最近搜索结果里的版本。前端只拿到版本 ID，提交下载时由这里换回完整版本（含磁力），
-    /// 这样网页和接口里都看不到原始发布名和磁力链接。
+    /// 搜索列表隐藏原始发布名和磁力链接，管理员主动复制时才单独取回磁力。
     /// </summary>
     public Release? FindRelease(string infoHash) =>
         _cache.Values
@@ -154,8 +156,8 @@ public sealed class SearchService
         return result;
     }
 
-    private SearchResult? Cached(string key) =>
-        _cache.TryGetValue(key, out var hit) && DateTimeOffset.UtcNow - hit.At < CacheTtl ? hit.Result : null;
+    private SearchResult? Cached(string key, TimeSpan? maxAge = null) =>
+        _cache.TryGetValue(key, out var hit) && DateTimeOffset.UtcNow - hit.At < (maxAge ?? CacheTtl) ? hit.Result : null;
 
     private void Store(string key, SearchResult result)
     {
@@ -181,7 +183,7 @@ public sealed class SearchService
             var batch = plan.Sources.SelectMany(sp => query.Kind == MediaKind.Series
                 ? sp.Keywords.SelectMany(k => SeasonForms(query).Select(f => (sp.Source, $"{title}{f} {k}")))
                 : sp.Keywords.Select(k => (sp.Source, $"{title} {k}")));
-            filtered = Merge(filtered, Filter(await RunAsync(batch, queries, errors, ct).ConfigureAwait(false), query));
+            filtered = Merge(filtered, Filter(await RunAsync(query, batch, queries, errors, ct).ConfigureAwait(false), query));
             if (filtered.Count > 0)
             {
                 break;
@@ -207,12 +209,12 @@ public sealed class SearchService
         var words = query.Kind == MediaKind.Series
             ? titles.SelectMany(t => SeasonForms(query).Where(f => f.Length > 0).Select(f => t + f)).ToList()
             : titles;
-        var filtered = Merge(preferred.Releases, Filter(await RunAsync(Each(plan, words), queries, errors, ct, FallbackPages).ConfigureAwait(false), query));
+        var filtered = Merge(preferred.Releases, Filter(await RunAsync(query, Each(plan, words), queries, errors, ct, FallbackPages).ConfigureAwait(false), query));
 
         // 剧集带季号也搜不到时，最后只用片名搜一次
         if (filtered.Count == 0 && query.Kind == MediaKind.Series)
         {
-            filtered = Filter(await RunAsync(Each(plan, titles), queries, errors, ct, FallbackPages).ConfigureAwait(false), query);
+            filtered = Filter(await RunAsync(query, Each(plan, titles), queries, errors, ct, FallbackPages).ConfigureAwait(false), query);
         }
 
         return new SearchResult(query, Order(filtered, plan), queries, errors, false) { Plan = plan.Summary() };
@@ -292,14 +294,112 @@ public sealed class SearchService
     private static IEnumerable<(IResourceSource Source, string Keyword)> Each(SearchPlan plan, IReadOnlyList<string> words) =>
         plan.Sources.SelectMany(sp => words.Select(w => (sp.Source, w)));
 
+    private const int MaxEpisodeQueries = 36;
+
+    /// <summary>按季搜索结束后，列出没有单集版本的集号。整季包和多集包不算单集命中。</summary>
+    public IReadOnlyList<int[]> SupplementBatches(SearchResult result)
+    {
+        var query = result.Query;
+        if (query.Kind != MediaKind.Series || result.NeedsFallback || result.Plan?.Sources == 0) return [];
+        var rules = _rules();
+        var singles = new HashSet<int>();
+        var knownLast = 0;
+        foreach (var release in result.Releases)
+        {
+            var coverage = ReleaseDisplay.Coverage(release, rules, query.SeasonEpisodes);
+            if (!coverage.FullSeason && coverage.Episodes.Count == 1) singles.Add(coverage.Episodes[0]);
+            knownLast = Math.Max(knownLast, ReleaseDisplay.DeclaredSeasonCount(release.Name) ?? coverage.To ?? 0);
+        }
+        // 缺少 TMDb 集数时，只搜索发布名或清单能确认的范围。
+        var count = query.SeasonEpisodes is > 0 ? query.SeasonEpisodes.Value : knownLast;
+        return Enumerable.Range(1, Math.Min(count, 999)).Where(n => !singles.Contains(n)).Chunk(MaxEpisodeQueries).ToArray();
+    }
+
+    /// <summary>只补搜按季结果中缺少的单集。每集串行尝试，集与集之间并发。</summary>
+    public Task<SearchResult> SupplementAsync(MediaQuery query, IReadOnlyList<int> missing, CancellationToken ct) =>
+        SupplementAsync(query, missing, false, ct);
+
+    public async Task<SearchResult> SupplementAsync(MediaQuery query, IReadOnlyList<int> missing, bool refresh, CancellationToken ct)
+    {
+        var plan = _plan(query.EffectiveCategory);
+        var episodes = missing.Distinct().Take(MaxEpisodeQueries).ToArray();
+        var title = SearchTitles(query).FirstOrDefault() ?? query.Title;
+        var season = query.Season ?? 1;
+        var queries = new ConcurrentQueue<string>();
+        var errors = new ConcurrentQueue<string>();
+        var matches = new ConcurrentDictionary<int, IReadOnlyList<Release>>();
+        var pending = new List<int>();
+        string Key(int episode) => $"{query.TitleKey}|episode|{query.SeasonEpisodes}|{episode}";
+        foreach (var episode in episodes)
+        {
+            if (!refresh && Cached(Key(episode), EpisodeReuseTtl) is { } hit)
+            {
+                matches[episode] = hit.Releases;
+            }
+            else
+            {
+                pending.Add(episode);
+            }
+        }
+        // 先给每个缺集留一次查询，命中后剩余预算可用于其他集。
+        var retries = MaxEpisodeQueries - pending.Count;
+        await Parallel.ForEachAsync(pending, new ParallelOptions
+        {
+            MaxDegreeOfParallelism = MaxParallelRequests,
+            CancellationToken = ct,
+        }, async (episode, token) =>
+        {
+            var words = new[] { $"{title} 第{ChineseNumeral(season)}季 {episode:00}集", $"{title} S{season:00}E{episode:00}" };
+            var first = true;
+            foreach (var (source, keyword) in Each(plan, words))
+            {
+                if (!first && Interlocked.Decrement(ref retries) < 0) break;
+                first = false;
+                queries.Enqueue(keyword);
+                var (releases, error) = await SearchOneAsync(query, source, keyword, 1, token, episode).ConfigureAwait(false);
+                if (error is not null) errors.Enqueue(error);
+                var found = Filter(releases, query).Where(r => IsSingle(r, query, episode)).ToList();
+                if (found.Count == 0) continue;
+                matches[episode] = found;
+                break;
+            }
+        }).ConfigureAwait(false);
+
+        var combined = Merge([], episodes.Where(matches.ContainsKey).SelectMany(n => matches[n]));
+        var result = new SearchResult(query, Order(combined, plan), queries.Distinct().ToList(), errors.ToArray(), pending.Count == 0)
+        {
+            Plan = plan.Summary(),
+        };
+        // 只缓存成功命中的单集，未命中或站点失败的集仍允许重试。
+        foreach (var episode in pending)
+        {
+            if (matches.TryGetValue(episode, out var found))
+            {
+                Store(Key(episode), new SearchResult(query, found, [], [], false));
+            }
+            else if (refresh)
+            {
+                // 强制刷新未命中时，下一次搜索不能重新显示已经失效的旧版本。
+                _cache.TryRemove(Key(episode), out _);
+            }
+        }
+        return result;
+    }
+
+    private bool IsSingle(Release release, MediaQuery query, int episode)
+    {
+        var coverage = ReleaseDisplay.Coverage(release, _rules(), query.SeasonEpisodes);
+        return !coverage.FullSeason && coverage.Episodes.Count == 1 && coverage.Episodes[0] == episode;
+    }
+
     /// <summary>同一级的请求并发（最多 MaxParallelRequests 个），结果按请求顺序拼接，保证排序稳定。</summary>
-    private async Task<List<Release>> RunAsync(IEnumerable<(IResourceSource Source, string Keyword)> requests, List<string> queries, List<string> errors, CancellationToken ct, int? maxPages = null)
+    private async Task<List<Release>> RunAsync(MediaQuery query, IEnumerable<(IResourceSource Source, string Keyword)> requests,
+        List<string> queries, List<string> errors, CancellationToken ct, int? maxPages = null)
     {
         var list = requests.ToList();
         queries.AddRange(list.Select(r => r.Keyword).Distinct().Where(k => !queries.Contains(k)).ToList());
-        using var gate = new SemaphoreSlim(MaxParallelRequests);
         var tasks = list
-            .Select(r => SearchOneAsync(r.Source, r.Keyword, maxPages, gate, ct))
+            .Select(r => SearchOneAsync(query, r.Source, r.Keyword, maxPages, ct))
             .ToList();
         var outcomes = await Task.WhenAll(tasks).ConfigureAwait(false);
 
@@ -321,13 +421,16 @@ public sealed class SearchService
     /// <summary>降级搜索不带发布者关键词，结果多且杂，只取前 3 页（30 条）。</summary>
     private const int FallbackPages = 3;
 
-    private async Task<(IReadOnlyList<Release> Releases, string? Error)> SearchOneAsync(IResourceSource source, string keyword, int? maxPages, SemaphoreSlim gate, CancellationToken ct)
+    private async Task<(IReadOnlyList<Release> Releases, string? Error)> SearchOneAsync(
+        MediaQuery query, IResourceSource source, string keyword, int? maxPages, CancellationToken ct, int? episode = null)
     {
-        await gate.WaitAsync(ct).ConfigureAwait(false);
+        await _requests.WaitAsync(ct).ConfigureAwait(false);
         var watch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            var releases = await source.SearchAsync(keyword, ct, maxPages).ConfigureAwait(false);
+            var releases = source is HtmlSource html
+                ? await html.SearchAsync(keyword, ct, maxPages, name => AcceptDetail(name, query, episode)).ConfigureAwait(false)
+                : await source.SearchAsync(keyword, ct, maxPages).ConfigureAwait(false);
             Report?.Invoke(new SourceReport(source.Name, true, watch.Elapsed, releases.Count, null));
             return (releases, null);
         }
@@ -338,8 +441,22 @@ public sealed class SearchService
         }
         finally
         {
-            gate.Release();
+            _requests.Release();
         }
+    }
+
+    private bool AcceptDetail(string name, MediaQuery query, int? episode)
+    {
+        if (!MatchesTitle(name, query, ReleaseParser.ParseSeason(name), ReleaseParser.ParseYear(name))) return false;
+        return episode is null || IsSingle(new Release { Name = name }, query, episode.Value);
+    }
+
+    private static bool MatchesTitle(string name, MediaQuery query, int? season, int? year)
+    {
+        if (query.Kind == MediaKind.Movie && query.Year is int expected && year is int actual && Math.Abs(actual - expected) > 1)
+            return false;
+        if (query.Kind == MediaKind.Series && (season ?? 1) != (query.Season ?? 1)) return false;
+        return !ReleaseParser.IsAdult(name) && NameMentions(name, query);
     }
 
     internal List<Release> Filter(IEnumerable<Release> releases, MediaQuery query)
@@ -360,29 +477,7 @@ public sealed class SearchService
                 continue;
             }
 
-            // 标题里的年份与查询年份差 1 年以上：多半是同名的另一部
-            if (query.Year is int year && r.Traits.Year is int ry && Math.Abs(ry - year) > 1 && query.Kind == MediaKind.Movie)
-            {
-                continue;
-            }
-
-            if (query.Kind == MediaKind.Series)
-            {
-                var wanted = query.Season ?? 1;
-                if (r.Traits.Season is int s ? s != wanted : wanted != 1)
-                {
-                    continue;
-                }
-
-                // 单集、分集包也保留，由前端按"整季 / 单集"分开展示
-            }
-
-            if (ReleaseParser.IsAdult(r.Name))
-            {
-                continue;
-            }
-
-            if (!NameMentions(r.Name, query))
+            if (!MatchesTitle(r.Name, query, r.Traits.Season, r.Traits.Year))
             {
                 continue;
             }

@@ -33,7 +33,11 @@ public sealed partial class HtmlSource : IResourceSource
 
     private HtmlRule Rule => _rule.Html!;
 
-    public async Task<IReadOnlyList<Release>> SearchAsync(string keyword, CancellationToken ct, int? maxPages = null)
+    public Task<IReadOnlyList<Release>> SearchAsync(string keyword, CancellationToken ct, int? maxPages = null) =>
+        SearchAsync(keyword, ct, maxPages, null);
+
+    internal async Task<IReadOnlyList<Release>> SearchAsync(string keyword, CancellationToken ct, int? maxPages,
+        Func<string, bool>? acceptDetail)
     {
         var results = new List<Release>();
         var pending = new List<Pending>();
@@ -44,7 +48,8 @@ public sealed partial class HtmlSource : IResourceSource
             var (html, url) = await FetchAsync(keyword, Rule.FirstPage + page, ct).ConfigureAwait(false);
             var items = Extract(_rule, MiniHtml.Parse(html), url);
             results.AddRange(items.Where(i => i.Release is not null).Select(i => i.Release!));
-            pending.AddRange(items.Where(i => i.Release is null && i.Link is not null));
+            pending.AddRange(items.Where(i => i.Release is null && i.Link is not null
+                && (acceptDetail is null || acceptDetail(i.Title))));
             if (items.Count == 0)
             {
                 break;
@@ -219,13 +224,22 @@ public sealed partial class HtmlSource : IResourceSource
     /// <summary>"18.6 GB""980MB""1.2 TiB" → 字节数；认不出为 0。</summary>
     public static long ParseSize(string? text)
     {
-        if (string.IsNullOrEmpty(text) || SizePattern().Match(text) is not { Success: true } m)
+        if (string.IsNullOrEmpty(text))
         {
             return 0;
         }
 
-        var n = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
-        var unit = char.ToUpperInvariant(m.Groups[2].Value[0]);
+        // 网页常在包大小之前列出附件和每集大小。只有一个候选值时才允许无标签回退。
+        var totals = PackageSizePattern().Matches(text);
+        var matches = totals.Count > 0 ? totals : SizePattern().Matches(text);
+        var sizes = matches.Select(ParseBytes).Distinct().Take(2).ToArray();
+        return sizes.Length == 1 ? sizes[0] : 0;
+    }
+
+    private static long ParseBytes(Match match)
+    {
+        var n = double.Parse(match.Groups["value"].Value, CultureInfo.InvariantCulture);
+        var unit = char.ToUpperInvariant(match.Groups["unit"].Value[0]);
         var factor = unit switch
         {
             'T' => 1024d * 1024 * 1024 * 1024,
@@ -234,7 +248,8 @@ public sealed partial class HtmlSource : IResourceSource
             'K' => 1024d,
             _ => 1d,
         };
-        return (long)(n * factor);
+        var bytes = n * factor;
+        return bytes > 0 && bytes < long.MaxValue ? (long)bytes : 0;
     }
 
     /// <summary>文字里的第一个日期：2023-04-05、2023/4/5、2023.04.05、2023年4月5日。</summary>
@@ -255,8 +270,14 @@ public sealed partial class HtmlSource : IResourceSource
         }
     }
 
-    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB)\b", RegexOptions.IgnoreCase)]
+    // 相邻的行内标签会拼成「3.09 GBFile count: 5」，单位后可能直接跟下一字段。
+    private const string SizeExpression = @"(?<value>\d+(?:\.\d+)?)\s*(?<unit>[TGKM]i?B)(?=\b|File\s*count\b|Date\s*added\b)";
+
+    [GeneratedRegex(SizeExpression, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SizePattern();
+
+    [GeneratedRegex(@"(?:\b(?:file|total|torrent|pack(?:age)?)\s*size|(?:文件|资源|种子|下载包|整包)?总(?:大小|体积|容量)|(?:资源|种子|下载包|整包)(?:大小|体积|容量))\s*[:：]?\s*" + SizeExpression, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PackageSizePattern();
 
     [GeneratedRegex(@"((?:19|20)\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})")]
     private static partial Regex DatePattern();

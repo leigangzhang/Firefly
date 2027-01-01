@@ -22,7 +22,7 @@ public sealed class FireFlyRuntime
     private DateTime _loadedRulesFile;
     private DateTimeOffset _checkedAt;
 
-    public FireFlyRuntime(IMediaHost host, string dataDir)
+    public FireFlyRuntime(IMediaHost host, string dataDir, Func<string>? probePath = null)
     {
         DataDir = dataDir;
         Directory.CreateDirectory(dataDir);
@@ -40,7 +40,7 @@ public sealed class FireFlyRuntime
         MetadataCache.Prune();
         ImageCache.Prune();
         Favorites = new Favorites(new JsonStore<FavoriteList>(Path.Combine(dataDir, "favorites.json")));
-        Downloader = new MacThunderDownloader(() => DownloadDir, () => Rules);
+        Downloader = new MacThunderDownloader(() => DownloadDir, () => Rules, dataDir: DataDir);
         Search = new SearchService(() => Rules, category => SearchPlanner.Plan(Rules, Sources, category))
         {
             Report = r => _health[r.Source] = r,
@@ -54,7 +54,9 @@ public sealed class FireFlyRuntime
             ImageCache,
             () => Config.TmdbCacheEnabled);
         App = new FireFlyApp(Tasks, Downloader);
-        Watcher = new DownloadWatcher(Tasks, Downloader, new Archiver(host, () => Rules));
+        Archiver = new Archiver(host, () => Rules, file => MediaProbe.Check(probePath?.Invoke() ?? "ffprobe", file),
+            Tasks, Path.Combine(DataDir, "archived-downloads"));
+        Watcher = new DownloadWatcher(Tasks, Downloader, Archiver);
     }
 
     /// <summary>TMDb 元数据落盘缓存上限。</summary>
@@ -70,6 +72,11 @@ public sealed class FireFlyRuntime
     public DiskCache ImageCache { get; }
 
     public IMediaHost Host { get; }
+
+    public Archiver Archiver { get; }
+
+    // 只保留当前请求的移动进度，手动归档不写入下载任务。
+    internal ConcurrentDictionary<Guid, int> ArchiveProgress { get; } = new();
 
     public JsonStore<TaskList> Tasks { get; }
 

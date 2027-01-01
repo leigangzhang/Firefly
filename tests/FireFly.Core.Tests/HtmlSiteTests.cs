@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using FireFly.Core.Models;
 using FireFly.Core.Rules;
 using FireFly.Core.Sources;
 using Xunit;
@@ -118,6 +119,40 @@ public class HtmlSiteTests
     }
 
     [Fact]
+    public void ReadsPackageTotalInsteadOfFirstAttachmentOrEpisodeSize()
+    {
+        var page = new Uri("https://x.test/search");
+        var rule = new SourceRule { Name = "test", Html = new HtmlRule { Item = "li", Title = "a" } };
+        var doc = MiniHtml.Parse($"""
+            <ul>
+              <li><a href="magnet:?xt=urn:btih:{H1}">Sample S01 全36集</a>
+                <div>622.05 KB</div><div>1.58 GB</div><div>1.50 GB</div><span>File size: 3.09 GB</span><span>File count: 5</span></li>
+              <li><a href="magnet:?xt=urn:btih:{H2}">Sample S01E01</a>
+                <div>622.05 KB</div><div>737.23 MB</div><span>文件总大小：737.84 MB</span></li>
+              <li><a href="magnet:?xt=urn:btih:{H3}">Sample S01E02</a>
+                <div>622.05 KB</div><div>1.50 GB</div></li>
+            </ul>
+            """);
+        var items = HtmlSource.Extract(rule, doc, page);
+        Assert.Equal((long)(3.09 * 1024 * 1024 * 1024), items[0].Release!.PackageSizeBytes);
+        Assert.Equal((long)(737.84 * 1024 * 1024), items[1].Release!.PackageSizeBytes);
+        Assert.Equal(0, items[2].Release!.PackageSizeBytes);
+    }
+
+    [Fact]
+    public void ConflictingPackageTotalsAreUnknownAndExplicitSelectorTakesPriority()
+    {
+        var page = new Uri("https://x.test/search");
+        var rule = new SourceRule { Name = "test", Html = new HtmlRule { Item = "li", Title = "a" } };
+        var doc = MiniHtml.Parse("""
+            <li><a>Sample</a><div>File size: 1.5 GB</div><div>总大小：2 GB</div><div class="size">3 GB</div></li>
+            """);
+        Assert.Equal(0, Assert.Single(HtmlSource.Extract(rule, doc, page)).Size);
+        rule.Html.Size = ".size";
+        Assert.Equal(3L * 1024 * 1024 * 1024, Assert.Single(HtmlSource.Extract(rule, doc, page)).Size);
+    }
+
+    [Fact]
     public void GuessesListStructureAndIgnoresSidebar()
     {
         var page = new Uri("https://x.test/search?keyword=流浪地球&p=1");
@@ -180,6 +215,29 @@ public class HtmlSiteTests
         var json = JsonSerializer.Serialize(result.Rule, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var back = JsonSerializer.Deserialize<SourceRule>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         Assert.Equal(result.Rule.Html.Item, back.Html!.Item);
+    }
+
+    [Fact]
+    public async Task SupplementFiltersDetailCandidatesBeforeApplyingLimit()
+    {
+        var list = """
+            <ul><li><a href="/d/1">其他剧 S01E20</a></li>
+            <li><a href="/d/2">新聊斋 S01E19</a></li>
+            <li><a href="/d/3">新聊斋 S01E20-E24</a></li>
+            <li><a href="/d/4">新聊斋 S02E20</a></li>
+            <li><a href="/d/5">新聊斋 S01E20</a></li></ul>
+            """;
+        var pages = new Pages(u => (HttpStatusCode.OK, u.AbsolutePath == "/search" ? list : Detail(H1)));
+        var rule = new SourceRule
+        {
+            Name = "sample", Kind = SourceFactory.Html, Endpoints = ["https://sample.test/search?q={keyword}"],
+            Html = new HtmlRule { Item = "li", Title = "a", Link = "a@href", Detail = true, DetailLimit = 1 },
+        };
+        var service = new SearchService(() => [new HtmlSource(rule, new HttpClient(pages))], RulesLoader.LoadDefault, () => []);
+        var query = new MediaQuery { Kind = MediaKind.Series, Title = "新聊斋", Season = 1 };
+        var result = await service.SupplementAsync(query, [20], default);
+        Assert.Equal(H1.ToUpperInvariant(), Assert.Single(result.Releases).InfoHash);
+        Assert.Equal(["/search", "/d/5"], pages.Asked.Select(u => u.AbsolutePath));
     }
 
     [Fact]
